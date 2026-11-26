@@ -5,6 +5,7 @@ const Wallet = require('../models/Wallet');
 const ArtisanProfile = require('../models/ArtisanProfile');
 const Application = require('../models/Application');
 const NotificationService = require('../services/notificationService');
+const { releaseEscrow } = require('../services/escrowService');
 const { AppError } = require('../utils/errorHandler');
 const mongoose = require('mongoose');
 
@@ -215,38 +216,105 @@ exports.getAllDisputes = async (req, res, next) => {
 // RESOLVE DISPUTE
 // ==========================================
 exports.resolveDispute = async (req, res, next) => {
+
+  const session = await mongoose.startSession();
+
+
   try {
+    session.startTransaction();
     const { jobId } = req.params;
     const { resolution, refundAmount, refundTo, notes } = req.body;
     const adminId = req.user._id;
 
+    const amountToRefund = Number(refundAmount ?? 0);
+
+    if (!Number.isFinite(amountToRefund) || amountToRefund < 0) {
+      throw new AppError(
+      'VALIDATION_ERROR',
+      'Refund amount must be a valid non-negative amount.'
+    );
+  }
     const validResolutions = ['customer_favor', 'artisan_favor', 'compromise', 'dismissed'];
     if (!validResolutions.includes(resolution)) throw new AppError('VALIDATION_ERROR', 'Invalid resolution type');
 
-    const job = await Job.findById(jobId);
+    const job = await Job.findById(jobId).session(session);
     if (!job) throw new AppError('NOT_FOUND', 'Job not found');
     if (!job.dispute || job.dispute.status !== 'pending') throw new AppError('INVALID_STATUS', 'No active dispute found for this job');
 
     job.dispute.status = 'resolved';
-    job.dispute.resolution = { type: resolution, refundAmount: refundAmount || 0, refundTo: refundTo || null, notes: notes?.trim(), resolvedBy: adminId, resolvedAt: new Date() };
+    job.dispute.resolution = { type: resolution, refundAmount: amountToRefund, refundTo: refundTo || null, notes: notes?.trim(), resolvedBy: adminId, resolvedAt: new Date() };
 
-    if (resolution === 'customer_favor' && refundAmount > 0) {
-      const transaction = await Transaction.findOne({ jobId, type: 'payment' });
-      if (transaction) {
-        await Transaction.create({ jobId, payerId: job.artisanId, payeeId: job.customerId, amount: refundAmount, type: 'refund', status: 'success', description: `Dispute refund for: ${job.title}`, metadata: { disputeResolution: resolution, adminId: adminId.toString() } });
+    if (resolution === 'customer_favor' && amountToRefund > 0) {
+
+      const originalPayment = await Transaction.findOne({
+        jobId,
+        type: 'payment',
+        status: { $in: ['success', 'released'] }
+      }).session(session);
+
+      if (!originalPayment) {
+        throw new AppError(
+          'TRANSACTION_NOT_FOUND',
+          'Original payment transaction not found.'
+        );
       }
+
+      if (amountToRefund > Number(originalPayment.amount)) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Refund amount cannot exceed the original payment.'
+        );
+      }
+
+      await Transaction.create([{
+        jobId,
+        payerId: originalPayment.payeeId,
+        payeeId: originalPayment.payerId,
+        amount: amountToRefund,
+        type: 'refund',
+        status: 'pending',
+        description: `Refund pending for dispute: ${job.title}`,
+        metadata: {
+          disputeResolution: resolution,
+          adminId: adminId.toString(),
+          originalTransactionId: originalPayment._id.toString(),
+          refundTo: refundTo || null,
+          processingStatus: 'awaiting_manual_processing'
+        }
+      }], { session });
+
     } else if (resolution === 'artisan_favor') {
-      const transaction = await Transaction.findOne({ jobId, type: 'payment', status: 'success' });
-      if (transaction) {
-        const wallet = await Wallet.findOne({ artisanId: job.artisanId });
-        if (wallet) await wallet.releasePendingBalance(transaction.artisanAmount);
-        await transaction.releasePayment();
+
+      if (['paid', 'released'].includes(job.paymentStatus)) {
+        const releaseResult = await releaseEscrow({
+          jobId,
+          session,
+          allowDisputedJob: true
+        });
+
+        job.paymentStatus = releaseResult.job.paymentStatus;
+        job.releasedAt = releaseResult.job.releasedAt;
       }
-      job.paymentStatus = 'released';
     }
 
+
+  if (resolution === 'customer_favor') {
+    job.status = 'cancelled';
+    job.cancelledAt = new Date();
+    job.cancellationReason = 'Dispute resolved in customer favor';
+  } else if (
+    resolution === 'artisan_favor' ||
+    resolution === 'compromise'
+  ) {
     job.status = 'completed';
-    await job.save();
+  }
+
+  // Save inside the existing MongoDB transaction.
+  await job.save({ session });
+
+  // Commit all dispute and escrow changes together.
+  await session.commitTransaction();
+
 
     try {
       const customer = await User.findById(job.customerId);
@@ -259,8 +327,23 @@ exports.resolveDispute = async (req, res, next) => {
     }
 
     res.json({ success: true, message: 'Dispute resolved successfully', data: { job } });
-  } catch (error) {
+    } catch (error) {
+    // Roll back any uncommitted database changes.
+      if (session.inTransaction()) {
+        try {
+          await session.abortTransaction();
+        } catch (abortError) {
+          console.error(
+          '[resolveDispute] Rollback failed:',
+          abortError.message
+        );
+      }
+    }
+
     next(error);
+  } finally {
+    // Always close the MongoDB session.
+    await session.endSession();
   }
 };
 
@@ -292,13 +375,13 @@ exports.getArtisanAnalytics = async (req, res, next) => {
     jobStats.forEach(s => { jobStatusMap[s._id] = { count: s.count, totalBudget: s.totalBudget }; });
 
     const earnings = await Transaction.aggregate([
-      { $match: { payeeId: new mongoose.Types.ObjectId(artisanId), type: { $in: ['payment', 'payout'] }, status: { $in: ['success', 'released'] }, createdAt: { $gte: startDate } } },
+      { $match: { payeeId: new mongoose.Types.ObjectId(artisanId), type: 'payment', status: { $in: ['success', 'released'] }, createdAt: { $gte: startDate } } },
       { $group: { _id: null, totalEarned: { $sum: '$artisanAmount' }, totalPlatformFees: { $sum: '$platformFee' }, transactionCount: { $sum: 1 } } }
     ]);
     const earningsData = earnings[0] || { totalEarned: 0, totalPlatformFees: 0, transactionCount: 0 };
 
     const monthlyEarnings = await Transaction.aggregate([
-      { $match: { payeeId: new mongoose.Types.ObjectId(artisanId), type: { $in: ['payment', 'payout'] }, status: { $in: ['success', 'released'] }, createdAt: { $gte: startDate } } },
+      { $match: { payeeId: new mongoose.Types.ObjectId(artisanId), type: 'payment', status: { $in: ['success', 'released'] }, createdAt: { $gte: startDate } } },
       { $group: { _id: { year: { $year: '$createdAt' }, month: { $month: '$createdAt' } }, earnings: { $sum: '$artisanAmount' }, fees: { $sum: '$platformFee' }, count: { $sum: 1 } } },
       { $sort: { '_id.year': 1, '_id.month': 1 } }
     ]);
@@ -385,10 +468,7 @@ exports.getPendingVerifications = async (req, res, next) => {
     const [profiles, total] = await Promise.all([
       ArtisanProfile.find({
         'idVerification.isVerified': false,
-        $or: [
-          { 'idVerification.submittedAt': { $exists: true } },
-          { 'idVerification.documentUrl': { $exists: true, $nin: [null, ''] } }
-        ]
+        'idVerification.documentImage': { $exists: true, $nin: [null, ''] }
       })
         .sort({ 'idVerification.submittedAt': -1 })
         .skip(skip)
@@ -396,10 +476,7 @@ exports.getPendingVerifications = async (req, res, next) => {
         .lean(),
       ArtisanProfile.countDocuments({
         'idVerification.isVerified': false,
-        $or: [
-          { 'idVerification.submittedAt': { $exists: true } },
-          { 'idVerification.documentUrl': { $exists: true, $nin: [null, ''] } }
-        ]
+        'idVerification.documentImage': { $exists: true, $nin: [null, ''] }
       })
     ]);
 
@@ -427,23 +504,25 @@ exports.getPendingVerifications = async (req, res, next) => {
       const userData = userIdStr ? userMap.get(userIdStr) : null;
 
       return {
+        _id: artisanId,
         id: artisanId,
-        userId: userIdStr,
-        name: userData?.fullName || p.name || p.fullName || 'Unknown Artisan',
-        email: userData?.email || p.email || 'N/A',
-        phone: userData?.phone || p.phone || 'N/A',
-        profession: p.profession || 'Not specified',
-        profileImage: userData?.profileImage || p.profileImage || null,
-        idVerification: p.idVerification || {},
-        submittedAt: p.idVerification?.submittedAt || p.createdAt,
-        // Include user object for frontend consistency
-        user: userData || {
+        userId: userData || {
           _id: userIdStr || artisanId,
           fullName: p.name || p.fullName || 'Unknown Artisan',
           email: p.email || 'N/A',
           phone: p.phone || 'N/A',
           profileImage: p.profileImage || null
-        }
+        },
+        name: userData?.fullName || p.name || p.fullName || 'Unknown Artisan',
+        email: userData?.email || p.email || 'N/A',
+        phone: userData?.phone || p.phone || 'N/A',
+        profession: p.profession || 'Not specified',
+        experienceYears: p.experienceYears,
+        rate: p.rate || null,
+        bio: p.bio || '',
+        profileImage: userData?.profileImage || p.profileImage || null,
+        idVerification: p.idVerification || {},
+        submittedAt: p.idVerification?.submittedAt || p.createdAt
       };
     });
 
@@ -478,8 +557,12 @@ exports.verifyArtisan = async (req, res, next) => {
       await profile.save();
 
       if (profile.userId) {
-        await User.findByIdAndUpdate(profile.userId, { isVerified: true });
+        await User.findByIdAndUpdate(profile.userId, {
+          isIdentityVerified: true,
+          isVerified: true
+        });
       }
+
 
       res.json({ success: true, message: 'Artisan verified successfully', data: { profile } });
     } else if (action === 'reject') {
@@ -488,6 +571,12 @@ exports.verifyArtisan = async (req, res, next) => {
       profile.idVerification.rejectionReason = reason || 'Verification rejected';
       profile.idVerification.verifiedBy = req.user._id;
       await profile.save();
+      if (profile.userId) {
+        await User.findByIdAndUpdate(profile.userId, {
+          isIdentityVerified: false,
+          isVerified: false
+        });
+      }
 
       res.json({ success: true, message: 'Verification rejected', data: { profile } });
     } else {

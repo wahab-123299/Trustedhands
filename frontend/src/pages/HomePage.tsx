@@ -85,7 +85,7 @@ const HomePage = () => {
           <div className="grid lg:grid-cols-2 gap-12 items-center">
             <div>
               <Badge className="mb-4 bg-emerald-100 text-emerald-700 hover:bg-emerald-100">
-                #1 Artisan Marketplace in Nigeria
+                A marketplace for skills, services and opportunities
               </Badge>
               <h1 className="text-4xl lg:text-5xl font-bold text-gray-900 mb-6 leading-tight">
                 Find Skilled <span className="text-emerald-600">Artisans</span> for Your Home, Organisation or Business Needs

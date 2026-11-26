@@ -30,7 +30,7 @@ transporter.verify((error) => {
     }
   } else {
     console.log('[Email] ✅ Brevo SMTP ready');
-  }
+  });
 });
 
 const FROM_EMAIL = process.env.FROM_EMAIL || process.env.SMTP_USER || 'noreply@trustedhand.org';

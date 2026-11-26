@@ -1,5 +1,6 @@
 const Job = require('../models/Job');
 const mongoose = require('mongoose');
+const { releaseEscrow } = require('../services/escrowService');
 
 // ==========================================
 // FILE A DISPUTE (Customer or Artisan)
@@ -95,9 +96,12 @@ exports.fileDispute = async (req, res) => {
     // Update job with dispute
     job.dispute = dispute;
     job.status = 'disputed';
-    
+
+
+    // Save the newly filed dispute.
     await job.save({ session });
     await session.commitTransaction();
+
 
     // Notify other party (async, don't block response)
     notifyDisputeFiled(job, isCustomer ? 'artisan' : 'customer');
@@ -339,7 +343,21 @@ exports.resolveDispute = async (req, res) => {
     }
 
     await job.save({ session });
-    await session.commitTransaction();
+
+    // Release escrow within this same MongoDB transaction.
+    if (resolution === 'artisan_favor') {
+    const releaseResult = await releaseEscrow({
+      jobId: job._id,
+      session,
+      allowDisputedJob: true
+    });
+
+    job.paymentStatus = releaseResult.job.paymentStatus;
+    job.releasedAt = releaseResult.job.releasedAt;
+  }
+
+  // Commit dispute resolution and escrow release together.
+  await session.commitTransaction();
 
     // Process refund if applicable (async)
     if (refundAmount > 0 && refundTo) {

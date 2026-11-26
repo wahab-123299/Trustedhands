@@ -609,7 +609,6 @@ exports.verifyEmail = async (req, res, next) => {
     }
 
     user.isEmailVerified = true;
-    user.isVerified = true;
     user.emailVerificationToken = undefined;
     user.emailVerificationExpires = undefined;
     await user.save();

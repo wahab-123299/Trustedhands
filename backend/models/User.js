@@ -93,10 +93,20 @@ const userSchema = new mongoose.Schema({
       message: 'Invalid image URL format'
     }
   },
+  // Dedicated identity verification flag.
+  // This must never be set by email verification.
+  isIdentityVerified: {
+    type: Boolean,
+    default: false
+  },
+
+  // Legacy field. Retained temporarily for backward compatibility.
+  // New code must use isIdentityVerified instead.
   isVerified: {
     type: Boolean,
     default: false
   },
+
   isEmailVerified: {
     type: Boolean,
     default: false
@@ -135,7 +145,6 @@ const userSchema = new mongoose.Schema({
     createdAt: { 
       type: Date, 
       default: Date.now,
-      expires: '7d'
     },
     deviceInfo: String
   }],
@@ -147,7 +156,6 @@ const userSchema = new mongoose.Schema({
     blacklistedAt: { 
       type: Date, 
       default: Date.now,
-      expires: '30d'
     }
   }],
   googleId: {

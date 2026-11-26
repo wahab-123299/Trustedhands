@@ -27,7 +27,13 @@ const transactionSchema = new mongoose.Schema({
   amount: {
     type: Number,
     required: [true, 'Amount is required'],
-    min: [0, 'Amount cannot be negative'],
+    min: [0.01, 'Amount must be positive'],
+      validate: {
+        validator: function(value) {
+          return this.type === 'payout' || value >= 1000;
+        },
+        message: 'Payment amount must be at least ₦1,000'
+      },
     set: v => Math.round(v * 100) / 100
   },
   platformFee: {
@@ -53,6 +59,14 @@ const transactionSchema = new mongoose.Schema({
     sparse: true,
     trim: true
   },
+  authorizationUrl: {
+    type: String,
+    trim: true
+  },
+  accessCode: {
+    type: String,
+    trim: true
+  },
   paystackTransactionId: {
     type: String,
     index: true,
@@ -63,6 +77,10 @@ const transactionSchema = new mongoose.Schema({
     type: String,
     index: true,
     sparse: true,
+    trim: true
+  },
+  paystackTransferId: {
+    type: String,
     trim: true
   },
   paystackTransferCode: {
@@ -266,11 +284,39 @@ transactionSchema.methods.markAsSuccessful = async function(paystackData) {
 };
 
 transactionSchema.methods.markAsFailed = async function(reason, code) {
-  this.status = 'failed';
-  this.failureReason = reason;
-  this.failureCode = code;
-  this.failedAt = new Date();
-  return await this.save();
+  const updatedTransaction = await this.constructor.findOneAndUpdate(
+    {
+      _id: this._id,
+      status: { $in: ['pending', 'processing'] }
+    },
+    {
+      $set: {
+        status: 'failed',
+        failureReason: reason || 'Transaction failed',
+        failureCode: code || 'failed',
+        failedAt: new Date()
+      }
+    },
+    {
+      new: true,
+      runValidators: true
+    }
+  );
+
+  if (updatedTransaction) {
+    return updatedTransaction;
+  }
+
+  // Check whether another webhook already failed this transaction.
+  const latestTransaction = await this.constructor.findById(this._id);
+
+  if (latestTransaction?.status === 'failed') {
+    return latestTransaction;
+  }
+
+  throw new Error(
+    `Cannot mark transaction as failed. Current status: ${latestTransaction?.status || 'not found'}`
+  );
 };
 
 transactionSchema.methods.markAsRefunded = async function(refundReason, refundAmount) {
@@ -295,14 +341,46 @@ transactionSchema.methods.markWithdrawalComplete = async function(transferData) 
   if (this.type !== 'withdrawal') {
     throw new Error('Can only complete withdrawal transactions');
   }
-  
-  this.status = 'success';
-  this.paystackTransferId = transferData.id?.toString();
-  this.paystackTransferCode = transferData.transfer_code;
-  this.processedAt = new Date();
-  this.netAmount = transferData.amount ? transferData.amount / 100 : this.amount;
-  
-  return await this.save();
+
+  if (this.status === 'success') {
+    return this;
+  }
+
+  if (!['pending', 'processing'].includes(this.status)) {
+    throw new Error(`Cannot complete withdrawal with status: ${this.status}`);
+  }
+
+  const update = await this.constructor.findOneAndUpdate(
+    {
+      _id: this._id,
+      type: 'withdrawal',
+      status: { $in: ['pending', 'processing'] }
+    },
+    {
+      $set: {
+        status: 'success',
+        paystackTransferId: transferData.id?.toString(),
+        paystackTransferCode: transferData.transfer_code,
+        processedAt: new Date(),
+        netAmount: transferData.amount
+          ? transferData.amount / 100
+          : this.amount
+      }
+    },
+    { new: true, runValidators: true }
+  );
+
+  if (update) {
+    return update;
+  }
+
+  const latestTransaction = await this.constructor.findById(this._id);
+
+  if (latestTransaction?.status === 'success') {
+    return latestTransaction;
+  }
+
+  throw new Error('Withdrawal completion could not be confirmed');
 };
 
 // ==========================================
@@ -322,19 +400,6 @@ transactionSchema.pre('save', function(next) {
   next();
 });
 
-transactionSchema.post('save', async function(doc) {
-  if (doc.status === 'success' && doc.type === 'payment') {
-    try {
-      const Wallet = mongoose.model('Wallet');
-      const wallet = await Wallet.findOne({ artisanId: doc.payeeId });
-      
-      if (wallet) {
-        await wallet.holdInPending(doc.artisanAmount);
-      }
-    } catch (error) {
-      console.error('Failed to update wallet after transaction:', error);
-    }
-  }
-});
+
 
 module.exports = mongoose.model('Transaction', transactionSchema);

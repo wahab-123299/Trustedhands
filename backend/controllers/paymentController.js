@@ -1,10 +1,10 @@
 // backend/controllers/paymentController.js
 const axios = require('axios');
 const crypto = require('crypto');
-const mongoose = require('mongoose');
-const { User, Job, Transaction, Wallet, ArtisanProfile } = require('../models');
+const { User, Job, Transaction, Wallet, ArtisanProfile, Milestone } = require('../models');
 const { AppError } = require('../utils/errorHandler');
 const NotificationService = require('../services/notificationService');
+const { releaseEscrow } = require('../services/escrowService');
 
 const PAYSTACK_BASE_URL = 'https://api.paystack.co';
 
@@ -22,75 +22,290 @@ const COMPLETED_TRANSACTIONS = new Set(); // In-memory dedup (use Redis in produ
 async function processSuccessfulPayment(transaction, paystackData) {
   const txId = transaction._id.toString();
 
-  // Check 1: Already processed in this process lifetime
-  if (COMPLETED_TRANSACTIONS.has(txId)) {
-    console.log(`[Payment] Already in memory cache: ${txId}`);
-    return { alreadyProcessed: true, source: 'memory' };
+  if (!['pending', 'processing', 'success', 'completed', 'released'].includes(transaction.status)) {
+    throw new Error(`Cannot process payment with status: ${transaction.status}`);
   }
 
-  // Check 2: Already marked success in DB
-  if (transaction.status === 'success' || transaction.status === 'completed') {
-    console.log(`[Payment] Already marked success in DB: ${txId}`);
-    COMPLETED_TRANSACTIONS.add(txId);
-    return { alreadyProcessed: true, source: 'database' };
+  if (transaction.type !== 'payment' || !transaction.jobId || !transaction.payeeId) {
+    throw new Error('Invalid job payment transaction details');
   }
 
-  // Atomic update: mark as processing to prevent race conditions
-  const updatedTx = await Transaction.findOneAndUpdate(
-    { _id: transaction._id, status: { $nin: ['success', 'completed'] } },
+  // Verify the exact Paystack amount before making any changes.
+  const paidAmountKobo = Number(paystackData?.amount);
+  const expectedAmountKobo = Math.round(Number(transaction.amount) * 100);
+
+  if (
+    !Number.isSafeInteger(paidAmountKobo) ||
+    !Number.isSafeInteger(expectedAmountKobo) ||
+    paidAmountKobo !== expectedAmountKobo
+  ) {
+    throw new Error(
+      `Paystack amount mismatch. Expected ${expectedAmountKobo} kobo, received ${paidAmountKobo}. No wallet credit made.`
+    );
+  }
+
+  if (
+    paystackData.currency &&
+    transaction.currency &&
+    paystackData.currency.toUpperCase() !== transaction.currency.toUpperCase()
+  ) {
+    throw new Error('Paystack currency does not match transaction currency');
+  }
+
+  const artisanAmount = Math.round(Number(transaction.artisanAmount) * 100) / 100;
+
+  if (!Number.isFinite(artisanAmount) || artisanAmount <= 0) {
+    throw new Error('Invalid artisan payment amount');
+  }
+
+  // Stage 1: Confirm and update the job.
+  // This is safe to retry if a later stage fails.
+  const job = await Job.findById(transaction.jobId)
+    .select('paymentStatus transactionId status hasMilestones');
+
+  if (!job) {
+    throw new Error(`Job not found for payment transaction ${txId}`);
+  }
+
+  if (job.status === 'cancelled') {
+    throw new Error('Cannot process payment for a cancelled job');
+  }
+
+  if (!['pending', 'paid', 'partially_released', 'released'].includes(job.paymentStatus)) {
+    throw new Error(`Job has incompatible payment status: ${job.paymentStatus}`);
+  }
+
+  if (job.transactionId && job.transactionId.toString() !== txId) {
+    throw new Error('Job is already linked to a different payment transaction');
+  }
+
+    // Move a newly funded job from pending to paid.
+  // Never reset a partially or fully released job to paid.
+  await Job.updateOne(
     {
-      status: 'success',
-      paidAt: new Date(paystackData.paid_at || Date.now()),
-      paystackTransactionId: paystackData.id,
-      paymentMethod: paystackData.channel || 'card',
-      metadata: {
-        ...transaction.metadata,
-        paystackResponse: {
-          id: paystackData.id,
-          channel: paystackData.channel,
-          card_type: paystackData.authorization?.card_type,
-          bank: paystackData.authorization?.bank,
-          last4: paystackData.authorization?.last4
+      _id: transaction.jobId,
+      status: { $ne: 'cancelled' },
+      paymentStatus: 'pending',
+      $or: [
+        { transactionId: { $exists: false } },
+        { transactionId: null },
+        { transactionId: transaction._id }
+      ]
+    },
+    {
+      $set: {
+        paymentStatus: 'paid',
+        transactionId: transaction._id
+      }
+    }
+  );
+
+  // For jobs already paid or released, only confirm/link the
+  // original funding transaction without changing payment progress.
+  await Job.updateOne(
+    {
+      _id: transaction.jobId,
+      status: { $ne: 'cancelled' },
+      paymentStatus: { $in: ['paid', 'partially_released', 'released'] },
+      $or: [
+        { transactionId: { $exists: false } },
+        { transactionId: null },
+        { transactionId: transaction._id }
+      ]
+    },
+    {
+      $set: {
+        transactionId: transaction._id
+      }
+    }
+  );
+
+  const updatedJob = await Job.findById(transaction.jobId)
+    .select('paymentStatus transactionId status hasMilestones');
+
+  if (
+    !updatedJob ||
+    updatedJob.status === 'cancelled' ||
+    !['paid', 'partially_released', 'released'].includes(updatedJob.paymentStatus) ||
+    !updatedJob.transactionId ||
+    updatedJob.transactionId.toString() !== txId
+  ) {
+    throw new Error('Could not safely confirm the job payment update');
+  }
+
+
+  // Stage 2: Ensure the artisan wallet exists.
+  await Wallet.updateOne(
+    { artisanId: transaction.payeeId },
+    { $setOnInsert: { artisanId: transaction.payeeId } },
+    { upsert: true }
+  );
+
+  // Stage 3: Credit pending balance only if this transaction
+  // has not already been recorded in the wallet.
+  const walletResult = await Wallet.updateOne(
+    {
+      artisanId: transaction.payeeId,
+      transactions: {
+        $not: {
+          $elemMatch: {
+            transaction: transaction._id,
+            type: 'credit'
+          }
+        }
+      }
+
+    },
+
+    {
+      $inc: { pendingBalance: artisanAmount },
+      $push: {
+        transactions: {
+          transaction: transaction._id,
+          type: 'credit'
+        }
+      }
+    }
+  );
+
+  const modifiedCount = walletResult.modifiedCount ?? walletResult.nModified ?? 0;
+
+  if (modifiedCount === 0) {
+    const existingCredit = await Wallet.exists({
+      artisanId: transaction.payeeId,
+      transactions: {
+        $elemMatch: {
+          transaction: transaction._id,
+          type: 'credit'
+        }
+      }
+    });
+
+    if (!existingCredit) {
+      throw new Error('Wallet credit could not be confirmed');
+    }
+
+    console.log(`[Payment] Existing wallet credit found; no duplicate credit: ${txId}`);
+  }
+
+    // Stage 3B: Link every milestone to the original funding transaction.
+  if (job.hasMilestones) {
+    const jobMilestones = await Milestone.find({ jobId: transaction.jobId })
+      .select('fundingTransactionId')
+      .lean();
+
+    if (jobMilestones.length === 0) {
+      throw new Error(
+        'Milestone funding failed: this job has no milestone records.'
+      );
+    }
+
+    const hasConflictingFunding = jobMilestones.some(
+      milestone =>
+        milestone.fundingTransactionId &&
+        milestone.fundingTransactionId.toString() !== txId
+    );
+
+    if (hasConflictingFunding) {
+      throw new Error(
+        'Milestone funding failed: a milestone is linked to a different payment transaction.'
+      );
+    }
+
+    await Milestone.updateMany(
+      {
+        jobId: transaction.jobId,
+        $or: [
+          { fundingTransactionId: null },
+          { fundingTransactionId: { $exists: false } }
+        ]
+      },
+      {
+        $set: { fundingTransactionId: transaction._id }
+      }
+    );
+
+    const verifiedMilestones = await Milestone.find({
+      jobId: transaction.jobId
+    })
+      .select('fundingTransactionId')
+      .lean();
+
+    const allMilestonesLinked =
+      verifiedMilestones.length === jobMilestones.length &&
+      verifiedMilestones.every(
+        milestone =>
+          milestone.fundingTransactionId &&
+          milestone.fundingTransactionId.toString() === txId
+      );
+
+    if (!allMilestonesLinked) {
+      throw new Error(
+        'Milestone funding could not be fully confirmed; retry required.'
+      );
+    }
+
+    console.log(
+      `[Payment] All ${verifiedMilestones.length} milestones linked to funding transaction: ${txId}`
+    );
+  }
+  // Stage 4: Accept the job only if it is still pending.
+  await Job.updateOne(
+    {
+      _id: transaction.jobId,
+      status: 'pending',
+      paymentStatus: 'paid',
+      transactionId: transaction._id
+    },
+    { $set: { status: 'accepted' } }
+  );
+
+  // Stage 5: Mark the transaction successful LAST.
+  const completedTx = await Transaction.findOneAndUpdate(
+    {
+      _id: transaction._id,
+      status: { $in: ['pending', 'processing'] }
+    },
+    {
+      $set: {
+        status: 'success',
+        paidAt: new Date(paystackData.paid_at || Date.now()),
+        paystackTransactionId: paystackData.id?.toString(),
+        paymentMethod: getPaymentMethod(paystackData.channel),
+        metadata: {
+          ...(transaction.metadata || {}),
+          paystackResponse: {
+            id: paystackData.id,
+            channel: paystackData.channel,
+            card_type: paystackData.authorization?.card_type,
+            bank: paystackData.authorization?.bank,
+            last4: paystackData.authorization?.last4
+          }
         }
       }
     },
     { new: true }
   );
 
-  if (!updatedTx) {
-    // Another process won the race
-    console.log(`[Payment] Race condition lost for: ${txId}`);
-    return { alreadyProcessed: true, source: 'race_condition' };
+  if (!completedTx) {
+    const latestTx = await Transaction.findById(transaction._id);
+
+    if (latestTx && ['success', 'completed', 'released'].includes(latestTx.status)) {
+      COMPLETED_TRANSACTIONS.add(txId);
+      return { alreadyProcessed: true, source: 'concurrent_request' };
+    }
+
+    throw new Error('Payment completion could not be confirmed; retry required');
   }
 
   COMPLETED_TRANSACTIONS.add(txId);
 
-  // Update job
-  await Job.findByIdAndUpdate(transaction.jobId, {
-    paymentStatus: 'paid',
-    transactionId: transaction._id,
-    status: 'accepted',
-    acceptedAt: new Date()
-  });
-
-  // Credit artisan wallet (pending/escrow)
-  await Wallet.findOneAndUpdate(
-    { artisanId: transaction.payeeId },
-    {
-      $inc: { pendingBalance: transaction.artisanAmount },
-      $push: { transactions: transaction._id }
-    },
-    { upsert: true }
-  );
-
-  // Notifications
-  await sendPaymentNotifications(transaction);
+  await sendPaymentNotifications(completedTx);
 
   console.log(`[Payment] Successfully processed: ${txId}`);
-  return { alreadyProcessed: false, source: 'fresh' };
-}
 
-/**
+  return { alreadyProcessed: false, source: 'fresh' };
+}/**
  * Idempotently process a successful wallet deposit
  * Credits AVAILABLE balance directly (not escrow, not earnings)
  *
@@ -108,105 +323,231 @@ async function processWalletDeposit(transaction, paystackData) {
   const txId = transaction._id.toString();
 
   if (COMPLETED_TRANSACTIONS.has(txId)) {
-    console.log(`[WalletDeposit] Already in memory cache: ${txId}`);
     return { alreadyProcessed: true };
   }
 
-  if (transaction.status === 'success' || transaction.status === 'completed') {
+  const existingTx = await Transaction.findById(transaction._id);
+
+  if (!existingTx) {
+    throw new Error(`Deposit transaction not found: ${txId}`);
+  }
+
+  if (['success', 'completed'].includes(existingTx.status)) {
     COMPLETED_TRANSACTIONS.add(txId);
     return { alreadyProcessed: true };
   }
 
-  // SECURITY: amount check BEFORE any state change. Never credit on mismatch.
-  const paidAmountNaira = paystackData.amount != null ? paystackData.amount / 100 : null;
-  if (paidAmountNaira === null || Math.abs(paidAmountNaira - transaction.amount) > 1) {
-    const reason = `SECURITY: Amount mismatch - Paystack paid ₦${paidAmountNaira}, expected ₦${transaction.amount}. Wallet NOT credited.`;
-    console.error(`[WalletDeposit] ${reason} Ref: ${transaction.paystackReference}`);
-    await transaction.markAsFailed(reason, 'amount_mismatch');
-    return { alreadyProcessed: false, amountMismatch: true };
+  if (!['pending', 'processing'].includes(existingTx.status)) {
+    throw new Error(
+      `Cannot process deposit with status: ${existingTx.status}`
+    );
   }
 
-  const txFilter = { _id: transaction._id, status: { $nin: ['success', 'completed'] } };
-  const txUpdate = {
-    status: 'success',
-    paidAt: new Date(paystackData.paid_at || Date.now()),
-    paystackTransactionId: paystackData.id?.toString(),
-    paymentMethod: getPaymentMethod(paystackData.channel) // 'bank' -> 'bank_transfer' (valid enum)
-  };
-  const walletUpdate = {
-    $inc: { balance: transaction.amount },
-    $push: { transactions: { transaction: transaction._id, type: 'credit' } }
-  };
+  if (
+    existingTx.type !== 'deposit' ||
+    !existingTx.payeeId ||
+    !Number.isFinite(Number(existingTx.amount)) ||
+    Number(existingTx.amount) <= 0 ||
+    !existingTx.paystackReference
+  ) {
+    throw new Error('Invalid wallet deposit transaction details');
+  }
 
-  // ---- Path 1: atomic multi-document transaction (MongoDB replica set / Atlas M10+) ----
-  try {
-    const session = await mongoose.startSession();
-    let outcome;
-    try {
-      await session.withTransaction(async () => {
-        const updatedTx = await Transaction.findOneAndUpdate(txFilter, txUpdate, { new: true, session });
-        if (!updatedTx) {
-          outcome = { alreadyProcessed: true }; // race lost; no writes to commit
-          return;
+  // Only accept a successful Paystack payment for this exact reference.
+  if (
+    String(paystackData?.status || '').toLowerCase() !== 'success' ||
+    !paystackData?.reference ||
+    paystackData.reference !== existingTx.paystackReference
+  ) {
+    throw new Error('Paystack status or reference verification failed');
+  }
+
+  // Paystack reports kobo; the database stores naira.
+  const paidAmountKobo = Number(paystackData.amount);
+  const expectedAmountKobo = Math.round(Number(existingTx.amount) * 100);
+
+  if (
+    !Number.isSafeInteger(paidAmountKobo) ||
+    !Number.isSafeInteger(expectedAmountKobo) ||
+    paidAmountKobo !== expectedAmountKobo
+  ) {
+    const reason =
+      `Paystack amount mismatch. Expected ${expectedAmountKobo} kobo, ` +
+      `received ${paidAmountKobo}.`;
+
+    await Transaction.findOneAndUpdate(
+      {
+        _id: existingTx._id,
+        status: { $in: ['pending', 'processing'] }
+      },
+      {
+        $set: {
+          status: 'failed',
+          failureReason: reason,
+          failureCode: 'amount_mismatch',
+          failedAt: new Date()
         }
-        await Wallet.findOneAndUpdate({ artisanId: transaction.payeeId }, walletUpdate, { upsert: true, session });
-        outcome = { alreadyProcessed: false };
-      }, {
-        readConcern: { level: 'majority' },
-        writeConcern: { w: 'majority' }
-      });
-    } finally {
-      session.endSession();
-    }
+      }
+    );
 
-    if (outcome.alreadyProcessed) {
-      console.log(`[WalletDeposit] Race condition lost for: ${txId}`);
-      return outcome;
-    }
+    throw new Error(reason);
+  }
 
-    COMPLETED_TRANSACTIONS.add(txId);
-    console.log(`[WalletDeposit] Successfully processed (atomic transaction): ${txId}`);
-    return outcome;
-  } catch (err) {
-    if (!isTransactionsUnsupportedError(err)) {
-      throw err; // genuine error (DB down, etc.) - webhook logs it, Paystack may retry
-    }
-    console.warn('[WalletDeposit] MongoDB transactions unsupported on this deployment (e.g. Atlas M0), using compensating fallback.');
+  const paidCurrency = String(paystackData.currency || '').toUpperCase();
+  const expectedCurrency = String(existingTx.currency || 'NGN').toUpperCase();
 
-    // ---- Path 2: compensating fallback (no session support) ----
-    const updatedTx = await Transaction.findOneAndUpdate(txFilter, txUpdate, { new: true });
-    if (!updatedTx) {
-      console.log(`[WalletDeposit] Race condition lost for: ${txId}`);
+  if (!paidCurrency || paidCurrency !== expectedCurrency) {
+    const reason =
+      `Deposit currency mismatch. Expected ${expectedCurrency}, ` +
+      `received ${paidCurrency || 'missing'}.`;
+
+    await Transaction.findOneAndUpdate(
+      {
+        _id: existingTx._id,
+        status: { $in: ['pending', 'processing'] }
+      },
+      {
+        $set: {
+          status: 'failed',
+          failureReason: reason,
+          failureCode: 'currency_mismatch',
+          failedAt: new Date()
+        }
+      }
+    );
+
+    throw new Error(reason);
+  }
+
+  // Claim or resume processing. A processing deposit can be retried
+  // after a server crash.
+  const claimedTx = await Transaction.findOneAndUpdate(
+    {
+      _id: existingTx._id,
+      status: { $in: ['pending', 'processing'] }
+    },
+    { $set: { status: 'processing' } },
+    { new: true }
+  );
+
+  if (!claimedTx) {
+    const latestTx = await Transaction.findById(existingTx._id);
+
+    if (latestTx && ['success', 'completed'].includes(latestTx.status)) {
+      COMPLETED_TRANSACTIONS.add(txId);
       return { alreadyProcessed: true };
     }
 
-    try {
-      await Wallet.findOneAndUpdate({ artisanId: transaction.payeeId }, walletUpdate, { upsert: true });
-    } catch (walletErr) {
-      // Credit failed AFTER status flip -> revert so a retry re-credits (no silent loss)
-      await Transaction.findByIdAndUpdate(transaction._id, { status: 'pending' });
-      console.error(`[WalletDeposit] Wallet credit failed, transaction reverted to 'pending' for retry: ${walletErr.message}`);
-      throw walletErr;
+    throw new Error('Deposit could not be claimed; retry required');
+  }
+
+  const walletAmount = Number(existingTx.amount);
+
+  // Ensure the artisan wallet exists.
+  try {
+    await Wallet.updateOne(
+      { artisanId: existingTx.payeeId },
+      { $setOnInsert: { artisanId: existingTx.payeeId } },
+      { upsert: true }
+    );
+  } catch (error) {
+    if (error.code !== 11000) {
+      throw error;
     }
 
-    COMPLETED_TRANSACTIONS.add(txId);
-    console.log(`[WalletDeposit] Successfully processed (fallback, non-atomic): ${txId}`);
-    return { alreadyProcessed: false };
+    const walletExists = await Wallet.exists({
+      artisanId: existingTx.payeeId
+    });
+
+    if (!walletExists) {
+      throw error;
+    }
   }
+
+  // Credit the balance and add the ledger entry in one atomic update.
+  // The ledger check prevents the same deposit being credited twice.
+  const walletResult = await Wallet.updateOne(
+    {
+      artisanId: existingTx.payeeId,
+      transactions:{
+        $not: {
+          $elemMatch: {
+            transaction: existingTx._id,
+            type: 'credit'
+          }
+        }
+      }
+    },
+    {
+      $inc: { balance: walletAmount },
+      $push: {
+        transactions: {
+          transaction: existingTx._id,
+          type: 'credit'
+        }
+      }
+    }
+  );
+
+  const modifiedCount =
+    walletResult.modifiedCount ?? walletResult.nModified ?? 0;
+
+  if (modifiedCount === 0) {
+    const existingCredit = await Wallet.exists({
+      artisanId: existingTx.payeeId,
+      transactions: {
+        $elemMatch: {
+          transaction: existingTx._id,
+          type: 'credit'
+        }
+      }
+    });
+
+    if (!existingCredit) {
+      throw new Error('Wallet credit could not be confirmed; retry required');
+    }
+
+    console.log(`[WalletDeposit] Existing credit confirmed: ${txId}`);
+  }
+
+  // Mark successful only after the wallet credit is confirmed.
+  const completedTx = await Transaction.findOneAndUpdate(
+    {
+      _id: existingTx._id,
+      status: 'processing'
+    },
+    {
+      $set: {
+        status: 'success',
+        paidAt: new Date(paystackData.paid_at || Date.now()),
+        paystackTransactionId: paystackData.id?.toString(),
+        paymentMethod: getPaymentMethod(paystackData.channel)
+      }
+    },
+    { new: true }
+  );
+
+  if (!completedTx) {
+    const latestTx = await Transaction.findById(existingTx._id);
+
+    if (latestTx && ['success', 'completed'].includes(latestTx.status)) {
+      COMPLETED_TRANSACTIONS.add(txId);
+      return { alreadyProcessed: true };
+    }
+
+    throw new Error(
+      'Wallet was credited, but deposit completion needs retry'
+    );
+  }
+
+  COMPLETED_TRANSACTIONS.add(txId);
+
+  console.log(`[WalletDeposit] Successfully processed: ${txId}`);
+
+  return { alreadyProcessed: false };
 }
 
-/**
- * Detect "transactions not supported" errors (Atlas M0/M2/M5, standalone mongod)
- */
-function isTransactionsUnsupportedError(err) {
-  const msg = (err && err.message) || '';
-  return (
-    msg.includes('Transaction numbers are only allowed') ||
-    msg.includes('multi-document transactions are not supported') ||
-    msg.includes('transactions are not supported') ||
-    err?.codeName === 'IllegalOperation'
-  );
-}
+
 
 /**
  * Send notifications for payment received
@@ -279,13 +620,6 @@ exports.initializePayment = async (req, res, next) => {
       throw new AppError('JOB_INVALID_STATUS', 'Payment has already been processed for this job.');
     }
 
-    if (job.hasMilestones) {
-      throw new AppError(
-        'JOB_HAS_MILESTONES',
-        'This job uses milestone-based payments. Please use the milestone payment endpoints.'
-      );
-    }
-
     const artisanProfile = await ArtisanProfile.findOne({ userId: job.artisanId });
     if (!artisanProfile) {
       throw new AppError('ARTISAN_NOT_FOUND', 'Artisan profile not found.');
@@ -301,7 +635,66 @@ exports.initializePayment = async (req, res, next) => {
       throw new AppError('VALIDATION_ERROR', 'Maximum payment amount is ₦10,000,000.');
     }
 
-    // Check for existing pending transaction
+    // Validate milestone funding before initializing Paystack
+    let jobMilestones = [];
+    let milestonePlatformFee = null;
+    let milestoneArtisanAmount = null;
+
+    if (job.hasMilestones) {
+      jobMilestones = await Milestone.find({ jobId })
+        .select('amount platformFee artisanAmount fundingTransactionId')
+        .lean();
+
+      if (jobMilestones.length === 0) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'This job is marked as milestone-based but has no milestones.'
+        );
+      }
+
+      const totalMilestoneAmount = jobMilestones.reduce(
+        (sum, milestone) => sum + Number(milestone.amount),
+        0
+      );
+
+      if (Math.abs(totalMilestoneAmount - amount) > 0.001) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'The total milestone amount must match the job payment amount.'
+        );
+      }
+
+      if (jobMilestones.some(milestone => milestone.fundingTransactionId)) {
+        throw new AppError(
+          'PAYMENT_ALREADY_PROCESSED',
+          'One or more milestones have already been funded.'
+        );
+      }
+
+      milestonePlatformFee = Math.round(
+        jobMilestones.reduce(
+          (sum, milestone) => sum + Number(milestone.platformFee),
+          0
+        ) * 100
+      ) / 100;
+
+      milestoneArtisanAmount = Math.round(
+        jobMilestones.reduce(
+          (sum, milestone) => sum + Number(milestone.artisanAmount),
+          0
+        ) * 100
+      ) / 100;
+
+      if (Math.abs(milestonePlatformFee + milestoneArtisanAmount - amount) > 0.01) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Milestone fee and artisan amounts do not reconcile with the job payment.'
+        );
+      }
+    }
+
+    let transaction;
+
     const existingTransaction = await Transaction.findOne({
       jobId,
       status: 'pending',
@@ -309,43 +702,85 @@ exports.initializePayment = async (req, res, next) => {
     });
 
     if (existingTransaction) {
-      return res.json({
-        success: true,
-        data: {
-          authorization_url: `${PAYSTACK_BASE_URL}/payment/${existingTransaction.paystackReference}`,
-          reference: existingTransaction.paystackReference,
-          transactionId: existingTransaction._id,
-          amount: {
-            total: existingTransaction.amount,
-            platformFee: existingTransaction.platformFee,
-            artisanAmount: existingTransaction.artisanAmount
-          },
-          message: 'Existing payment session found'
+      if (job.hasMilestones) {
+        existingTransaction.platformFee = milestonePlatformFee;
+        existingTransaction.artisanAmount = milestoneArtisanAmount;
+        await existingTransaction.save();
+      }
+
+      const hasReusablePaymentSession = Boolean(
+        existingTransaction.paystackReference &&
+        existingTransaction.authorizationUrl &&
+        existingTransaction.accessCode
+      );
+
+      if (hasReusablePaymentSession) {
+        return res.json({
+          success: true,
+          data: {
+            authorization_url: existingTransaction.authorizationUrl,
+            access_code: existingTransaction.accessCode,
+            reference: existingTransaction.paystackReference,
+            transactionId: existingTransaction._id,
+            amount: {
+              total: existingTransaction.amount,
+              platformFee: existingTransaction.platformFee,
+              artisanAmount: existingTransaction.artisanAmount
+            },
+            message: 'Existing payment session found'
+          }
+        });
+      }
+
+      const hasIncompletePaymentSession = Boolean(
+        existingTransaction.paystackReference ||
+        existingTransaction.authorizationUrl ||
+        existingTransaction.accessCode
+      );
+
+      if (hasIncompletePaymentSession) {
+        throw new AppError(
+          'PAYMENT_FAILED',
+          'An earlier payment session could not be confirmed. Please contact support before trying again.'
+        );
+      }
+
+      transaction = existingTransaction;
+    }
+
+    if (!transaction) {
+      transaction = await Transaction.create({
+        jobId,
+        payerId: req.user._id,
+        payeeId: job.artisanId,
+        amount,
+        type: 'payment',
+        status: 'pending',
+        description: `Payment for job: ${job.title}`,
+        metadata: {
+          ...metadata,
+          jobTitle: job.title,
+          artisanName: artisanProfile.userId?.fullName
         }
       });
     }
 
-    const transaction = await Transaction.create({
-      jobId,
-      payerId: req.user._id,
-      payeeId: job.artisanId,
-      amount,
-      type: 'payment',
-      status: 'pending',
-      description: `Payment for job: ${job.title}`,
-      metadata: {
-        ...metadata,
-        jobTitle: job.title,
-        artisanName: artisanProfile.userId?.fullName
-      }
-    });
+    if (job.hasMilestones) {
+      transaction.platformFee = milestonePlatformFee;
+      transaction.artisanAmount = milestoneArtisanAmount;
+    }
+
+    // Persist the unique reference before contacting Paystack.
+    const paystackReference = `TH-${transaction._id}-${Date.now()}`;
+    transaction.paystackReference = paystackReference;
+    await transaction.save();
 
     const response = await axios.post(
       `${PAYSTACK_BASE_URL}/transaction/initialize`,
       {
         email: email || req.user.email,
         amount: Math.round(amount * 100),
-        reference: `TH_${transaction._id}_${Date.now()}`,
+        reference: paystackReference,
         callback_url: `${process.env.FRONTEND_URL}/payment/callback`,
         metadata: {
           jobId: jobId.toString(),
@@ -365,7 +800,22 @@ exports.initializePayment = async (req, res, next) => {
 
     const { data } = response.data;
 
+    if (
+      !data ||
+      data.reference !== paystackReference ||
+      typeof data.authorization_url !== 'string' ||
+      !data.authorization_url.startsWith('https://') ||
+      typeof data.access_code !== 'string' ||
+      !data.access_code
+    ) {
+      throw new Error(
+        'Paystack returned incomplete or mismatched payment initialization details.'
+      );
+    }
+
     transaction.paystackReference = data.reference;
+    transaction.authorizationUrl = data.authorization_url;
+    transaction.accessCode = data.access_code;
     await transaction.save();
 
     res.json({
@@ -435,7 +885,7 @@ exports.initializeWalletDeposit = async (req, res, next) => {
     });
 
     // Same reference convention as job payments, namespaced for deposits
-    const paystackReference = `TH_WD_${transaction._id}_${Date.now()}`;
+    const paystackReference = `TH-WD-${transaction._id}-${Date.now()}`;
 
     const response = await axios.post(
       `${PAYSTACK_BASE_URL}/transaction/initialize`,
@@ -460,8 +910,26 @@ exports.initializeWalletDeposit = async (req, res, next) => {
 
     const { data } = response.data;
 
+    if (
+      !data ||
+      data.reference !== paystackReference ||
+      typeof data.authorization_url !== 'string' ||
+      !data.authorization_url.startsWith('https://') ||
+      typeof data.access_code !== 'string' ||
+      !data.access_code
+    ) {
+      throw new Error(
+        'Paystack returned incomplete or mismatched wallet deposit initialization details.'
+      );
+    }
+
     transaction.paystackReference = data.reference;
+    transaction.authorizationUrl = data.authorization_url;
+    transaction.accessCode = data.access_code;
+
     await transaction.save();
+
+
 
     // Same response shape Wallet.tsx consumes (res.data.data.authorization_url)
     res.json({
@@ -499,14 +967,6 @@ exports.verifyPayment = async (req, res, next) => {
     // Find transaction
     let transaction = await Transaction.findOne({ paystackReference: reference });
 
-    // Already processed?
-    if (transaction && (transaction.status === 'success' || transaction.status === 'completed')) {
-      return res.json({
-        success: true,
-        message: 'Payment already verified',
-        data: { transaction, alreadyProcessed: true }
-      });
-    }
 
     // Verify with Paystack
     const response = await axios.get(
@@ -519,19 +979,33 @@ exports.verifyPayment = async (req, res, next) => {
 
     const { data } = response.data;
 
+
     if (data.status !== 'success') {
-      if (transaction) {
-        await transaction.markAsFailed(
-          data.gateway_response || 'Payment failed',
-          data.status
-        );
-      }
-      throw new AppError(
-        'PAYMENT_FAILED',
-        data.gateway_response || `Payment verification failed with status: ${data.status}`
+      const failedStatuses = ['failed', 'abandoned'];
+
+      if (transaction && failedStatuses.includes(data.status)) {
+        await Transaction.findOneAndUpdate(
+          {
+            _id: transaction._id,
+            status: { $in: ['pending', 'processing'] }
+          },
+          {
+            $set: {
+              status: 'failed',
+              failureReason: data.gateway_response || 'Payment failed',
+              failureCode: data.status,
+              failedAt: new Date()
+            }
+          }
       );
     }
 
+    throw new AppError(
+      'PAYMENT_FAILED',
+      data.gateway_response ||
+        `Payment verification returned status: ${data.status}`
+    );
+  }
     if (!transaction) {
       throw new AppError('NOT_FOUND', 'Transaction not found for this reference.');
     }
@@ -569,99 +1043,105 @@ exports.verifyPayment = async (req, res, next) => {
 // ==========================================
 // ESCROW RELEASE
 // ==========================================
-
 exports.releasePayment = async (req, res, next) => {
   try {
     const { jobId } = req.params;
 
+    // Verify that the requesting customer owns this job.
     const job = await Job.findById(jobId);
+
     if (!job) {
       throw new AppError('JOB_NOT_FOUND', 'Job not found.');
     }
 
-    if (job.customerId.toString() !== req.user._id.toString()) {
-      throw new AppError('AUTH_UNAUTHORIZED', 'Only the customer can release payment.');
+    if (job.customerId?.toString() !== req.user._id.toString()) {
+      throw new AppError(
+        'AUTH_UNAUTHORIZED',
+        'Only the customer can release payment.'
+      );
     }
 
-    if (job.status !== 'completed') {
-      throw new AppError('JOB_INVALID_STATUS', 'Job must be marked as completed by artisan before releasing payment.');
-    }
+    // Perform the release through the shared atomic escrow service.
+    const result = await releaseEscrow({
+      jobId,
+      allowDisputedJob: false
+    });
 
-    if (job.paymentStatus !== 'paid') {
-      throw new AppError('JOB_INVALID_STATUS', 'Payment has already been released or was not made.');
-    }
+    const {
+      job: releasedJob,
+      transaction,
+      wallet,
+      alreadyReleased
+    } = result;
 
-    const transaction = await Transaction.findOne({ jobId, type: 'payment' });
-    if (!transaction) {
-      throw new AppError('NOT_FOUND', 'Transaction not found.');
-    }
-
-    if (transaction.status !== 'success') {
-      throw new AppError('PAYMENT_ERROR', 'Payment was not successful.');
-    }
-
-    const wallet = await Wallet.findOne({ artisanId: transaction.payeeId });
-    if (!wallet) {
-      throw new AppError('NOT_FOUND', 'Artisan wallet not found.');
-    }
-
-    // Release from pending to available
-    await wallet.releasePendingBalance(transaction.artisanAmount);
-
-    // Update transaction
-    await transaction.releasePayment();
-
-    job.paymentStatus = 'released';
-    job.releasedAt = new Date();
-    await job.save();
-
-    // Notify artisan
-    await notifyArtisanPaymentReleased(req.app.get('io'), transaction, wallet);
-
-    // Notifications
-    try {
-      const [artisan, customer] = await Promise.all([
-        User.findById(transaction.payeeId),
-        User.findById(transaction.payerId)
-      ]);
-
-      if (artisan) {
-        await NotificationService.send({
-          user: artisan,
-          type: 'payment_released',
-          channels: ['in_app', 'email'],
-          data: {
-            amount: transaction.artisanAmount,
-            jobTitle: job.title,
-            jobId: job._id,
-            walletBalance: wallet.balance
-          }
-        });
+    // Send notifications only after a new successful release.
+    // A repeated request must not send duplicate notifications.
+    if (!alreadyReleased) {
+      try {
+        await notifyArtisanPaymentReleased(
+          req.app.get('io'),
+          transaction,
+          wallet
+        );
+      } catch (error) {
+        console.error(
+          '[releasePayment] Artisan notification failed:',
+          error.message
+        );
       }
-      if (customer) {
-        await NotificationService.send({
-          user: customer,
-          type: 'payment_released_customer',
-          channels: ['in_app', 'email'],
-          data: {
-            amount: transaction.amount,
-            jobTitle: job.title,
-            jobId: job._id,
-            artisanName: artisan?.fullName
-          }
-        });
+
+      try {
+        const [artisan, customer] = await Promise.all([
+          User.findById(transaction.payeeId),
+          User.findById(transaction.payerId)
+        ]);
+
+        if (artisan) {
+          await NotificationService.send({
+            user: artisan,
+            type: 'payment_released',
+            channels: ['in_app', 'email'],
+            data: {
+              amount: transaction.artisanAmount,
+              jobTitle: releasedJob.title,
+              jobId: releasedJob._id,
+              walletBalance: wallet.balance
+            }
+          });
+        }
+
+        if (customer) {
+          await NotificationService.send({
+            user: customer,
+            type: 'payment_released_customer',
+            channels: ['in_app', 'email'],
+            data: {
+              amount: transaction.amount,
+              jobTitle: releasedJob.title,
+              jobId: releasedJob._id,
+              artisanName: artisan?.fullName
+            }
+          });
+        }
+      } catch (error) {
+        console.error(
+          '[releasePayment] Notification failed:',
+          error.message
+        );
       }
-    } catch (e) {
-      console.error('[releasePayment] Notification failed:', e.message);
     }
+
+    const populatedTransaction = await Transaction.findById(transaction._id)
+      .populate('jobId', 'title')
+      .populate('payerId', 'fullName');
 
     res.json({
       success: true,
-      message: 'Payment released successfully. Funds are now available in artisan wallet.',
+      message: alreadyReleased
+        ? 'Payment was already released. No additional funds were transferred.'
+        : 'Payment released successfully. Funds are now available in artisan wallet.',
       data: {
-        transaction: await Transaction.findById(transaction._id)
-          .populate('jobId', 'title')
-          .populate('payerId', 'fullName'),
+        transaction: populatedTransaction,
         wallet: {
           balance: wallet.balance,
           availableForWithdrawal: wallet.availableForWithdrawal
@@ -680,28 +1160,65 @@ exports.releasePayment = async (req, res, next) => {
 exports.webhook = async (req, res) => {
   try {
     const signature = req.headers['x-paystack-signature'];
-    if (!signature) {
-      console.error('Webhook: Missing signature');
-      return res.status(400).send('Missing signature');
+
+    if (!signature || typeof signature !== 'string') {
+      console.error('Webhook: Missing or invalid signature header');
+      return res.status(400).send('Missing or invalid signature');
+    }
+
+    if (!process.env.PAYSTACK_SECRET_KEY) {
+      console.error('Webhook: PAYSTACK_SECRET_KEY is not configured');
+      return res.status(500).send('Webhook configuration error');
+    }
+
+    if (!Buffer.isBuffer(req.body)) {
+      console.error('Webhook: Raw request body unavailable');
+      return res.status(400).send('Invalid webhook body');
+    }
+
+    if (!/^[a-f0-9]{128}$/i.test(signature)) {
+      console.error('Webhook: Invalid signature format');
+      return res.status(400).send('Invalid signature');
     }
 
     const expectedSignature = crypto
-      .createHmac('sha512', process.env.PAYSTACK_WEBHOOK_SECRET)
-      .update(JSON.stringify(req.body))
+      .createHmac('sha512', process.env.PAYSTACK_SECRET_KEY)
+      .update(req.body)
       .digest('hex');
 
-    if (!crypto.timingSafeEqual(
-      Buffer.from(signature),
-      Buffer.from(expectedSignature)
-    )) {
+    const receivedBuffer = Buffer.from(signature, 'hex');
+    const expectedBuffer = Buffer.from(expectedSignature, 'hex');
+
+    if (
+      receivedBuffer.length !== expectedBuffer.length ||
+      !crypto.timingSafeEqual(receivedBuffer, expectedBuffer)
+    ) {
       console.error('Webhook: Invalid signature');
       return res.status(400).send('Invalid signature');
     }
 
+    let event;
+    try {
+      event = JSON.parse(req.body.toString('utf8'));
+    } catch {
+      console.error('Webhook: Invalid JSON body');
+      return res.status(400).send('Invalid JSON body');
+    }
 
+    if (
+      !event ||
+      typeof event.event !== 'string' ||
+      !event.data ||
+      typeof event.data !== 'object' ||
+      Array.isArray(event.data)
+    ) {
+      console.error('Webhook: Invalid event structure');
+      return res.status(400).send('Invalid webhook event');
+    }
 
-    const event = req.body;
-    console.log(`Webhook received: ${event.event}`, { reference: event.data?.reference });
+    console.log(`Webhook received: ${event.event}`, {
+      reference: event.data.reference
+    });
 
     switch (event.event) {
       case 'charge.success':
@@ -723,10 +1240,14 @@ exports.webhook = async (req, res) => {
         console.log(`Unhandled webhook event: ${event.event}`);
     }
 
-    res.status(200).json({ received: true });
+    return res.status(200).json({ received: true });
   } catch (error) {
     console.error('Webhook processing error:', error);
-    res.status(200).json({ received: true, error: 'Processing error logged' });
+
+    return res.status(500).json({
+      received: false,
+      error: 'Webhook processing failed; retry required'
+    });
   }
 };
 
@@ -768,50 +1289,106 @@ async function handleChargeSuccess(data) {
 async function handleChargeFailed(data) {
   const { reference, gateway_response } = data;
 
-  const transaction = await Transaction.findOne({ paystackReference: reference });
-  if (!transaction) return;
+  const transaction = await Transaction.findOne({
+    paystackReference: reference
+  });
 
-  if (transaction.status === 'failed') return;
-
-  await transaction.markAsFailed(gateway_response || 'Payment failed', 'failed');
-
-  // Deposits have no jobId; skip job update for non-job transactions
-  if (transaction.jobId) {
-    await Job.findByIdAndUpdate(transaction.jobId, {
-      paymentStatus: 'failed'
-    });
+  if (!transaction) {
+    console.log(`[Webhook] Failed payment transaction not found: ${reference}`);
+    return;
   }
 
-  console.log(`[Webhook] Payment failed processed: ${reference}`);
+  const failedTx = await Transaction.findOneAndUpdate(
+    {
+      _id: transaction._id,
+      status: { $in: ['pending', 'processing'] }
+    },
+    {
+      $set: {
+        status: 'failed',
+        failureReason: gateway_response || 'Payment failed',
+        failureCode: 'failed',
+        failedAt: new Date()
+      }
+    },
+    { new: true }
+  );
+
+  if (!failedTx) {
+    console.log(
+      `[Webhook] Failure ignored; transaction is no longer pending: ${reference}`
+    );
+    return;
+  }
+
+  console.log(`[Webhook] Payment failure recorded: ${reference}`);
 }
 
 async function handleTransferSuccess(data) {
-  const { reference, id, amount, recipient } = data;
+  const { reference, id, amount, recipient, currency, status } = data;
 
-  const transaction = await Transaction.findOne({ paystackTransferReference: reference });
+  const transaction = await Transaction.findOne({
+    paystackTransferReference: reference
+  });
+
   if (!transaction) {
     console.error(`[Webhook] Withdrawal transaction not found: ${reference}`);
     return;
   }
 
-  if (transaction.status === 'success' || transaction.status === 'completed') {
-    console.log(`[Webhook] Withdrawal already completed: ${reference}`);
+  if (transaction.type !== 'withdrawal') {
+    console.error(`[Webhook] Invalid transaction type for transfer: ${reference}`);
     return;
   }
 
+  // Verify the actual Paystack transfer before changing wallet balances.
+  const receivedAmountKobo = Number(amount);
+  const expectedAmountKobo = Math.round(Number(transaction.amount) * 100);
+
+  const receivedCurrency = String(currency || '').toUpperCase();
+  const expectedCurrency = String(transaction.currency || 'NGN').toUpperCase();
+
+  if (
+    !Number.isSafeInteger(receivedAmountKobo) ||
+    !Number.isSafeInteger(expectedAmountKobo) ||
+    expectedAmountKobo <= 0 ||
+    receivedAmountKobo !== expectedAmountKobo ||
+    receivedCurrency !== expectedCurrency ||
+    String(status || '').toLowerCase() !== 'success'
+  ) {
+    throw new Error(
+      `Paystack transfer verification mismatch for ${reference}. ` +
+      `Expected ${expectedAmountKobo} kobo ${expectedCurrency}; ` +
+      `received ${amount} kobo ${receivedCurrency || 'missing'}.`
+    );
+  }
+
+  if (!['pending', 'processing', 'success'].includes(transaction.status)) {
+    console.error(
+      `[Webhook] Transfer success ignored for transaction status ${transaction.status}: ${reference}`
+    );
+    return;
+  }
+
+  const wallet = await Wallet.findOne({ artisanId: transaction.payeeId });
+
+  if (!wallet) {
+    throw new Error(`Wallet not found for withdrawal: ${reference}`);
+  }
+
+  // Complete the wallet first. This method is idempotent.
+  await wallet.completeWithdrawal(reference, String(id || ''));
+
+  // Only mark the transaction successful after the wallet is updated.
   await transaction.markWithdrawalComplete({
     id,
     amount,
-    transfer_code: recipient?.transfer_code
+    transfer_code: data.transfer_code || recipient?.transfer_code
   });
-
-  const wallet = await Wallet.findOne({ artisanId: transaction.payeeId });
-  if (wallet) {
-    await wallet.completeWithdrawal(reference, id.toString());
-  }
 
   try {
     const artisan = await User.findById(transaction.payeeId);
+
     if (artisan) {
       await NotificationService.send({
         user: artisan,
@@ -819,7 +1396,7 @@ async function handleTransferSuccess(data) {
         channels: ['in_app', 'email'],
         data: {
           amount: transaction.amount,
-          reference: reference,
+          reference,
           bankName: transaction.metadata?.bankName
         }
       });
@@ -834,20 +1411,44 @@ async function handleTransferSuccess(data) {
 async function handleTransferFailed(data) {
   const { reference, reason } = data;
 
-  const transaction = await Transaction.findOne({ paystackTransferReference: reference });
-  if (!transaction) return;
+  const transaction = await Transaction.findOne({
+    paystackTransferReference: reference
+  });
 
-  if (transaction.status === 'failed') return;
+  if (!transaction) {
+    console.error(`[Webhook] Withdrawal transaction not found: ${reference}`);
+    return;
+  }
 
-  await transaction.markAsFailed(reason, 'transfer_failed');
+  if (transaction.type !== 'withdrawal') {
+    console.error(`[Webhook] Invalid transaction type for transfer: ${reference}`);
+    return;
+  }
+
+  if (!['pending', 'processing', 'failed'].includes(transaction.status)) {
+    console.log(
+      `[Webhook] Transfer failure ignored for transaction status ${transaction.status}: ${reference}`
+    );
+    return;
+  }
 
   const wallet = await Wallet.findOne({ artisanId: transaction.payeeId });
-  if (wallet) {
-    await wallet.failWithdrawal(reference, reason);
+
+  if (!wallet) {
+    throw new Error(`Wallet not found for withdrawal: ${reference}`);
+  }
+
+  // Release the pending reservation first. This operation is idempotent.
+  await wallet.failWithdrawal(reference, reason);
+
+  // Only mark the transaction failed after the wallet is updated.
+  if (transaction.status !== 'failed') {
+    await transaction.markAsFailed(reason, 'transfer_failed');
   }
 
   try {
     const artisan = await User.findById(transaction.payeeId);
+
     if (artisan) {
       await NotificationService.send({
         user: artisan,
@@ -855,8 +1456,8 @@ async function handleTransferFailed(data) {
         channels: ['in_app', 'email'],
         data: {
           amount: transaction.amount,
-          reference: reference,
-          reason: reason
+          reference,
+          reason: reason || 'Transfer failed'
         }
       });
     }
@@ -870,20 +1471,69 @@ async function handleTransferFailed(data) {
 async function handleTransferReversed(data) {
   const { reference, reason } = data;
 
-  const transaction = await Transaction.findOne({ paystackTransferReference: reference });
-  if (!transaction || transaction.status === 'reversed') return;
+  const transaction = await Transaction.findOne({
+    paystackTransferReference: reference
+  });
 
-  transaction.status = 'reversed';
-  transaction.failureReason = reason;
-  await transaction.save();
+  if (!transaction) {
+    console.error(`[Webhook] Withdrawal transaction not found: ${reference}`);
+    return;
+  }
+
+  if (transaction.type !== 'withdrawal') {
+    console.error(`[Webhook] Invalid transaction type for transfer: ${reference}`);
+    return;
+  }
+
+  if (!['success', 'reversed'].includes(transaction.status)) {
+    console.log(
+      `[Webhook] Transfer reversal ignored for transaction status ${transaction.status}: ${reference}`
+    );
+    return;
+  }
 
   const wallet = await Wallet.findOne({ artisanId: transaction.payeeId });
-  if (wallet) {
-    await wallet.failWithdrawal(reference, `Reversed: ${reason}`);
+
+  if (!wallet) {
+    throw new Error(`Wallet not found for withdrawal: ${reference}`);
+  }
+
+  // Restore the wallet balance only once.
+  await wallet.reverseWithdrawal(
+    reference,
+    reason || 'Paystack transfer reversed'
+  );
+
+  // Update the transaction after the wallet reversal succeeds.
+  if (transaction.status !== 'reversed') {
+    const updatedTransaction = await Transaction.findOneAndUpdate(
+      {
+        _id: transaction._id,
+        type: 'withdrawal',
+        status: 'success'
+      },
+      {
+        $set: {
+          status: 'reversed',
+          failureReason: reason || 'Paystack transfer reversed',
+          failedAt: new Date()
+        }
+      },
+      { new: true, runValidators: true }
+    );
+
+    if (!updatedTransaction) {
+      const latestTransaction = await Transaction.findById(transaction._id);
+
+      if (latestTransaction?.status !== 'reversed') {
+        throw new Error(`Transaction reversal could not be confirmed: ${reference}`);
+      }
+    }
   }
 
   try {
     const artisan = await User.findById(transaction.payeeId);
+
     if (artisan) {
       await NotificationService.send({
         user: artisan,
@@ -891,14 +1541,16 @@ async function handleTransferReversed(data) {
         channels: ['in_app', 'email'],
         data: {
           amount: transaction.amount,
-          reference: reference,
-          reason: `Reversed: ${reason}`
+          reference,
+          reason: `Reversed: ${reason || 'Paystack transfer reversed'}`
         }
       });
     }
   } catch (e) {
     console.error('[handleTransferReversed] Notification failed:', e.message);
   }
+
+  console.log(`[Webhook] Transfer reversal processed: ${reference}`);
 }
 
 // ==========================================
@@ -906,117 +1558,246 @@ async function handleTransferReversed(data) {
 // ==========================================
 
 exports.requestWithdrawal = async (req, res, next) => {
+  let wallet;
+  let withdrawalId;
+  let transaction;
+  let reference;
+  let paystackCallStarted = false;
+
   try {
     const { amount } = req.body;
     const userId = req.user._id;
+    const numericAmount = Number(amount);
 
-    if (!amount || isNaN(amount) || amount <= 0) {
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
       throw new AppError('VALIDATION_ERROR', 'Valid amount is required.');
     }
 
-    const withdrawalAmount = Math.round(parseFloat(amount) * 100) / 100;
+    const withdrawalAmount = Math.round(numericAmount * 100) / 100;
 
-    const wallet = await Wallet.findOne({ artisanId: userId });
+    wallet = await Wallet.findOne({ artisanId: userId });
+
     if (!wallet) {
       throw new AppError('NOT_FOUND', 'Wallet not found.');
     }
 
     if (!wallet.bankDetails?.accountNumber || !wallet.bankDetails?.bankCode) {
-      throw new AppError('VALIDATION_ERROR', 'Please add your bank details in your profile first.');
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Please add your bank details in your profile first.'
+      );
     }
 
     if (withdrawalAmount < 500) {
-      throw new AppError('VALIDATION_ERROR', 'Minimum withdrawal amount is ₦500.');
-    }
-
-    const availableBalance = wallet.balance - wallet.totalPendingWithdrawal;
-    if (withdrawalAmount > availableBalance) {
       throw new AppError(
         'VALIDATION_ERROR',
-        `Insufficient available balance. Available: ₦${availableBalance.toLocaleString()}, Requested: ₦${withdrawalAmount.toLocaleString()}`
+        'Minimum withdrawal amount is ₦500.'
       );
     }
 
-    const { withdrawalId } = await wallet.requestWithdrawal(withdrawalAmount);
+    // Reserve the funds atomically.
+    const reservation = await wallet.requestWithdrawal(withdrawalAmount);
+    withdrawalId = reservation.withdrawalId;
 
-    const transaction = await Transaction.create({
-      payeeId: userId,
-      payerId: userId,
-      walletId: wallet._id,
-      amount: withdrawalAmount,
-      type: 'withdrawal',
-      status: 'pending',
-      description: 'Withdrawal to bank account',
-      metadata: {
-        withdrawalId: withdrawalId.toString(),
-        bankName: wallet.bankDetails.bankName,
-        accountNumber: wallet.bankDetails.accountNumber
-      }
-    });
+    // Use the refreshed wallet containing the newly reserved withdrawal.
+    wallet = reservation.wallet;
+
+    // Generate the reference before contacting Paystack.
+    reference = `TH_WD_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
 
     try {
-      const transferData = await initiatePaystackTransfer(
-        withdrawalAmount,
-        wallet.bankDetails,
-        `TrustedHand Withdrawal - ${userId}`
-      );
+      // Save the reference in the transaction before the external API call.
+      transaction = await Transaction.create({
+        payeeId: userId,
+        payerId: userId,
+        walletId: wallet._id,
+        amount: withdrawalAmount,
+        type: 'withdrawal',
+        status: 'processing',
+        paystackTransferReference: reference,
+        description: 'Withdrawal to bank account',
+        metadata: {
+          withdrawalId: withdrawalId.toString(),
+          bankName: wallet.bankDetails.bankName,
+          accountNumber: wallet.bankDetails.accountNumber
+        }
+      });
 
-      transaction.paystackTransferReference = transferData.reference;
-      transaction.status = 'processing';
-      await transaction.save();
+      // Save the same reference in the wallet before contacting Paystack.
+      await wallet.processWithdrawal(withdrawalId, reference);
+    } catch (setupError) {
+      console.error('[requestWithdrawal] Setup failed:', setupError.message);
 
-      await wallet.processWithdrawal(withdrawalId, transferData.reference);
-
+      // No Paystack transfer request has been made yet.
       try {
-        const user = await User.findById(userId);
-        await NotificationService.send({
-          user: user,
-          type: 'withdrawal_initiated',
-          channels: ['in_app', 'email'],
-          data: {
-            amount: withdrawalAmount,
-            reference: transferData.reference,
-            bankName: wallet.bankDetails.bankName,
-            accountNumber: wallet.bankDetails.accountNumber.slice(-4)
-          }
-        });
-      } catch (e) {
-        console.error('[requestWithdrawal] Notification failed:', e.message);
+        const latestWallet = await Wallet.findById(wallet._id);
+        const latestWithdrawal = latestWallet?.withdrawalHistory.id(withdrawalId);
+
+        if (latestWithdrawal?.status === 'pending') {
+          await latestWallet.cancelWithdrawal(withdrawalId);
+        } else if (latestWithdrawal?.status === 'processing' && reference) {
+          await latestWallet.failWithdrawal(
+            reference,
+            'Withdrawal setup failed before Paystack transfer.'
+          );
+        }
+
+        if (transaction) {
+          await Transaction.findOneAndUpdate(
+            {
+              _id: transaction._id,
+              status: { $in: ['pending', 'processing'] }
+            },
+            {
+              $set: {
+                status: 'failed',
+                failureReason: setupError.message,
+                failedAt: new Date()
+              }
+            }
+          );
+        }
+      } catch (cleanupError) {
+        console.error(
+          '[requestWithdrawal] Setup cleanup failed:',
+          cleanupError.message
+        );
       }
 
-      res.json({
+      throw new AppError(
+        'PAYMENT_FAILED',
+        'Unable to prepare your withdrawal. Please check your wallet before trying again.'
+      );
+    }
+
+    let transferData;
+
+    try {
+      paystackCallStarted = true;
+
+      transferData = await initiatePaystackTransfer(
+        withdrawalAmount,
+        wallet.bankDetails,
+        `TrustedHand Withdrawal - ${userId}`,
+        reference
+      );
+    } catch (transferError) {
+      console.error(
+        '[requestWithdrawal] Paystack transfer error:',
+        transferError.message
+      );
+
+      if (transferError.definitive === true) {
+        // Only release the reservation when Paystack definitively rejected it.
+        await wallet.failWithdrawal(
+          reference,
+          transferError.message,
+          'transfer_failed'
+        );
+
+        await transaction.markAsFailed(
+          transferError.message,
+          'transfer_failed'
+        );
+
+        throw new AppError(
+          'PAYMENT_FAILED',
+          `Withdrawal was rejected: ${transferError.message}`
+        );
+      }
+
+      // An uncertain result must remain reserved for webhook/reconciliation.
+      return res.status(202).json({
         success: true,
-        message: 'Withdrawal request submitted successfully. Funds will be transferred within 24 hours.',
+        message:
+          'Your withdrawal request has been submitted, but its transfer status is being verified. Please do not submit another withdrawal for the same amount.',
         data: {
           transaction: await Transaction.findById(transaction._id),
           withdrawal: {
             id: withdrawalId,
             amount: withdrawalAmount,
             status: 'processing',
-            reference: transferData.reference
-          },
-          wallet: {
-            balance: wallet.balance,
-            availableForWithdrawal: wallet.availableForWithdrawal,
-            totalPendingWithdrawal: wallet.totalPendingWithdrawal
+            reference
           }
         }
       });
-    } catch (transferError) {
-      await wallet.cancelWithdrawal(withdrawalId);
+    }
 
-      await Transaction.findByIdAndUpdate(transaction._id, {
-        status: 'failed',
-        failureReason: transferError.message,
-        failedAt: new Date()
-      });
+    // Save Paystack's transfer details without overwriting a webhook result.
+    const updatedTransaction = await Transaction.findOneAndUpdate(
+      {
+        _id: transaction._id,
+        status: 'processing'
+      },
+      {
+        $set: {
+          paystackTransferReference: transferData.reference,
+          paystackTransferId: transferData.id?.toString(),
+          paystackTransferCode: transferData.transfer_code
+        }
+      },
+      { new: true }
+    );
 
-      throw new AppError(
-        'PAYMENT_FAILED',
-        `Failed to initiate withdrawal: ${transferError.message}. Please try again later.`
+    if (!updatedTransaction) {
+      console.warn(
+        `[requestWithdrawal] Transfer details not updated; reconciliation required: ${reference}`
       );
     }
+
+    try {
+      const user = await User.findById(userId);
+
+      if (user) {
+        await NotificationService.send({
+          user,
+          type: 'withdrawal_initiated',
+          channels: ['in_app', 'email'],
+          data: {
+            amount: withdrawalAmount,
+            reference,
+            bankName: wallet.bankDetails.bankName,
+            accountNumber: wallet.bankDetails.accountNumber.slice(-4)
+          }
+        });
+      }
+    } catch (notificationError) {
+      console.error(
+        '[requestWithdrawal] Notification failed:',
+        notificationError.message
+      );
+    }
+
+    const latestWallet = await Wallet.findById(wallet._id);
+
+    return res.json({
+      success: true,
+      message:
+        'Withdrawal request submitted successfully. Funds will be transferred within 24 hours.',
+      data: {
+        transaction: await Transaction.findById(transaction._id),
+        withdrawal: {
+          id: withdrawalId,
+          amount: withdrawalAmount,
+          status: 'processing',
+          reference
+        },
+        wallet: {
+          balance: latestWallet.balance,
+          availableForWithdrawal: latestWallet.availableForWithdrawal,
+          totalPendingWithdrawal: latestWallet.totalPendingWithdrawal
+        }
+      }
+    });
   } catch (error) {
+    // Never release funds here if the Paystack transfer request was started.
+    if (paystackCallStarted) {
+      console.error(
+        '[requestWithdrawal] Error after Paystack call started; reservation retained:',
+        error.message
+      );
+    }
+
     next(error);
   }
 };
@@ -1025,13 +1806,26 @@ exports.requestWithdrawal = async (req, res, next) => {
 // HELPER FUNCTIONS
 // ==========================================
 
-async function initiatePaystackTransfer(amount, bankDetails, reason) {
+
+
+async function initiatePaystackTransfer(amount, bankDetails, reason, reference) {
+  if (!reference) {
+    const error = new Error('Withdrawal reference is required');
+    error.definitive = true;
+    error.transferAttempted = false;
+    throw error;
+  }
+
   if (!bankDetails.bankCode) {
-    throw new Error('Bank code is required');
+    const error = new Error('Bank code is required');
+    error.definitive = true;
+    error.transferAttempted = false;
+    throw error;
   }
 
   let recipientCode = bankDetails.paystackRecipientCode;
 
+  // Create and verify the recipient before attempting the transfer.
   if (!recipientCode) {
     try {
       const recipientResponse = await axios.post(
@@ -1052,10 +1846,16 @@ async function initiatePaystackTransfer(amount, bankDetails, reason) {
       );
 
       if (!recipientResponse.data?.status) {
-        throw new Error(recipientResponse.data?.message || 'Failed to create transfer recipient');
+        throw new Error(
+          recipientResponse.data?.message || 'Failed to create transfer recipient'
+        );
       }
 
       recipientCode = recipientResponse.data.data.recipient_code;
+
+      if (!recipientCode) {
+        throw new Error('Paystack did not return a recipient code');
+      }
 
       await Wallet.findOneAndUpdate(
         { 'bankDetails.accountNumber': bankDetails.accountNumber },
@@ -1065,12 +1865,23 @@ async function initiatePaystackTransfer(amount, bankDetails, reason) {
           'bankDetails.verifiedAt': new Date()
         }
       );
-    } catch (error) {
-      console.error('Recipient creation error:', error.response?.data || error.message);
-      throw new Error('Failed to verify bank account. Please check your bank details.', { cause: error });
+    } catch (cause) {
+      console.error(
+        'Recipient creation error:',
+        cause.response?.data || cause.message
+      );
+
+      const error = new Error(
+        'Failed to verify bank account. Please check your bank details.',
+        { cause }
+      );
+      error.definitive = true;
+      error.transferAttempted = false;
+      throw error;
     }
   }
 
+  // From this point, a network failure may mean Paystack accepted the transfer.
   try {
     const transferResponse = await axios.post(
       `${PAYSTACK_BASE_URL}/transfer`,
@@ -1078,8 +1889,8 @@ async function initiatePaystackTransfer(amount, bankDetails, reason) {
         source: 'balance',
         amount: Math.round(amount * 100),
         recipient: recipientCode,
-        reason: reason.substring(0, 100),
-        reference: `TH_WD_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
+        reason: String(reason || 'TrustedHand withdrawal').substring(0, 100),
+        reference
       },
       {
         headers: {
@@ -1090,22 +1901,61 @@ async function initiatePaystackTransfer(amount, bankDetails, reason) {
     );
 
     if (!transferResponse.data?.status) {
-      throw new Error(transferResponse.data?.message || 'Transfer initiation failed');
+      const error = new Error(
+        transferResponse.data?.message || 'Transfer initiation failed'
+      );
+
+      const returnedReference = transferResponse.data?.data?.reference;
+
+      // If Paystack returned a transfer reference, preserve the reservation.
+      // Otherwise, its explicit API rejection is treated as definitive.
+      error.definitive = !returnedReference;
+      error.transferAttempted = true;
+
+      throw error;
+    }
+
+    const transfer = transferResponse.data.data;
+
+    if (!transfer?.reference || transfer.reference !== reference) {
+      const error = new Error(
+        'Paystack response reference could not be verified. Withdrawal requires reconciliation.'
+      );
+      error.definitive = false;
+      error.transferAttempted = true;
+      throw error;
     }
 
     return {
-      reference: transferResponse.data.data.reference,
-      transfer_code: transferResponse.data.data.transfer_code,
-      id: transferResponse.data.data.id
+      reference: transfer.reference,
+      transfer_code: transfer.transfer_code,
+      id: transfer.id
     };
-  } catch (error) {
-    console.error('Transfer initiation error:', error.response?.data || error.message);
+  } catch (cause) {
+    console.error(
+      'Transfer initiation error:',
+      cause.response?.data || cause.message
+    );
 
-    if (error.response?.data?.message?.includes('insufficient')) {
-      throw new Error('Platform temporarily unable to process withdrawals. Please try again later.', { cause: error });
+    if (cause.definitive !== undefined) {
+      throw cause;
     }
 
-    throw new Error(error.response?.data?.message || 'Failed to initiate bank transfer', { cause: error });
+    const responseStatus = cause.response?.status;
+    const responseMessage = cause.response?.data?.message;
+
+    const error = new Error(
+      responseMessage ||
+      'Transfer outcome is uncertain. Please wait while we verify its status.',
+      { cause }
+    );
+
+    // An HTTP error alone does not prove that Paystack rejected
+    // the transfer. Keep the withdrawal reserved for reconciliation.
+    error.definitive = false;
+    error.transferAttempted = true;
+
+    throw error;
   }
 }
 
@@ -1198,7 +2048,7 @@ exports.getTransactionHistory = async (req, res, next) => {
           totalEarned: {
             $sum: {
               $cond: [
-                { $and: [{ $eq: ['$payeeId', userId] }, { $in: ['$type', ['payment', 'payout']] }] },
+                { $and: [{ $eq: ['$payeeId', userId] }, { $eq: ['$type', 'payment'] }] },
                 '$artisanAmount',
                 0
               ]

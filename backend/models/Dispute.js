@@ -69,7 +69,7 @@ const disputeSchema = new mongoose.Schema({
   updatedAt: {
     type: Date,
     default: Date.now
-  }
+  });
 });
 
 disputeSchema.index({ status: 1, createdAt: 1 });

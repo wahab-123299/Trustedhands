@@ -41,7 +41,7 @@ const artisanProfileSchema = new mongoose.Schema({
       default: 'job'
     }
   },
-  idVerification: {
+    idVerification: {
     idType: {
       type: String,
       enum: ['nin', 'drivers_license', 'voters_card', 'passport']
@@ -53,7 +53,16 @@ const artisanProfileSchema = new mongoose.Schema({
       default: false
     },
     verifiedAt: Date,
-    submittedAt: { type: Date, default: Date.now }
+    verifiedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User'
+    },
+    rejectedAt: Date,
+    rejectionReason: {
+      type: String,
+      trim: true
+    },
+    submittedAt: Date
   },
   bio: {
     type: String,
@@ -201,16 +210,6 @@ artisanProfileSchema.methods.updateRating = async function(newRating) {
 
 // Pre-save middleware
 artisanProfileSchema.pre('save', function(next) {
-  if (this.experienceYears && ['3-5', '5-10', '10+'].includes(this.experienceYears)) {
-    if (this.idVerification && this.idVerification.isVerified) {
-      this.isCertified = true;
-      this.canApplyForHighValueJobs = true;
-      if (!this.certificationDate) {
-        this.certificationDate = new Date();
-      }
-    }
-  }
-  
   if (!this.rate) {
     this.rate = { amount: 500, period: 'job' };
   }
