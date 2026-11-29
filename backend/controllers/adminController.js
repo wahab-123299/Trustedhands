@@ -6,6 +6,7 @@ const ArtisanProfile = require('../models/ArtisanProfile');
 const Application = require('../models/Application');
 const NotificationService = require('../services/notificationService');
 const { releaseEscrow } = require('../services/escrowService');
+const { processRefund } = require('../services/refundService');
 const { AppError } = require('../utils/errorHandler');
 const mongoose = require('mongoose');
 
@@ -218,7 +219,7 @@ exports.getAllDisputes = async (req, res, next) => {
 exports.resolveDispute = async (req, res, next) => {
 
   const session = await mongoose.startSession();
-
+    let refundTransactionId = null;
 
   try {
     session.startTransaction();
@@ -266,7 +267,7 @@ exports.resolveDispute = async (req, res, next) => {
         );
       }
 
-      await Transaction.create([{
+      const [refundTransaction] = await Transaction.create([{
         jobId,
         payerId: originalPayment.payeeId,
         payeeId: originalPayment.payerId,
@@ -279,9 +280,10 @@ exports.resolveDispute = async (req, res, next) => {
           adminId: adminId.toString(),
           originalTransactionId: originalPayment._id.toString(),
           refundTo: refundTo || null,
-          processingStatus: 'awaiting_manual_processing'
+          processingStatus: 'awaiting_paystack_submission'
         }
       }], { session });
+      refundTransactionId = refundTransaction._id;
 
     } else if (resolution === 'artisan_favor') {
 
@@ -314,7 +316,20 @@ exports.resolveDispute = async (req, res, next) => {
 
   // Commit all dispute and escrow changes together.
   await session.commitTransaction();
+      let refundProcessingStatus = 'not_required';
 
+    if (refundTransactionId) {
+      try {
+        await processRefund(refundTransactionId);
+        refundProcessingStatus = 'processing';
+      } catch (refundError) {
+        console.error(
+          '[resolveDispute] Refund submission requires review:',
+          refundError.message
+        );
+        refundProcessingStatus = 'pending_reconciliation';
+      }
+    }
 
     try {
       const customer = await User.findById(job.customerId);
@@ -326,7 +341,14 @@ exports.resolveDispute = async (req, res, next) => {
       console.error('[resolveDispute] Notification failed:', e.message);
     }
 
-    res.json({ success: true, message: 'Dispute resolved successfully', data: { job } });
+    res.json({
+  success: true,
+  message: 'Dispute resolved successfully',
+  data: {
+    job,
+    refundProcessingStatus
+  }
+});
     } catch (error) {
     // Roll back any uncommitted database changes.
       if (session.inTransaction()) {

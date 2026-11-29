@@ -1236,6 +1236,13 @@ exports.webhook = async (req, res) => {
       case 'transfer.reversed':
         await handleTransferReversed(event.data);
         break;
+      case 'refund.pending':
+      case 'refund.processing':
+      case 'refund.needs-attention':
+      case 'refund.failed':
+      case 'refund.processed':
+        await handleRefundEvent(event.event, event.data);
+        break;
       default:
         console.log(`Unhandled webhook event: ${event.event}`);
     }
@@ -1553,6 +1560,98 @@ async function handleTransferReversed(data) {
   console.log(`[Webhook] Transfer reversal processed: ${reference}`);
 }
 
+async function handleRefundEvent(eventType, data) {
+  const refundReference = data.refund_reference;
+  const originalReference = data.transaction_reference;
+
+  // Never guess which refund to update.
+  if (!refundReference) {
+    console.log(
+      `[Webhook] Refund event ${eventType} has no refund reference; awaiting reconciliation`
+    );
+    return;
+  }
+
+  const refundTransaction = await Transaction.findOne({
+    type: 'refund',
+    'metadata.paystackRefundReference': refundReference
+  });
+
+  if (!refundTransaction) {
+    console.error(
+      `[Webhook] Refund transaction not found: ${refundReference}`
+    );
+    return;
+  }
+
+  const originalTransaction = await Transaction.findById(
+    refundTransaction.metadata?.originalTransactionId
+  );
+
+  if (
+    !originalTransaction ||
+    originalTransaction.type !== 'payment' ||
+    (
+      originalReference &&
+      originalTransaction.paystackReference !== originalReference &&
+      originalTransaction.paystackTransactionId !== originalReference
+    )
+  ) {
+    throw new Error(
+      `Original payment mismatch for refund: ${refundReference}`
+    );
+  }
+
+  const statusMap = {
+    'refund.pending': 'pending',
+    'refund.processing': 'processing',
+    'refund.needs-attention': 'processing',
+    'refund.failed': 'failed',
+    'refund.processed': 'success'
+  };
+
+  const newStatus = statusMap[eventType];
+
+  if (!newStatus) return;
+
+  // Do not allow an old webhook to reverse a completed refund.
+  if (
+    ['success', 'failed'].includes(refundTransaction.status) &&
+    refundTransaction.status !== newStatus
+  ) {
+    console.log(
+      `[Webhook] Ignoring refund event ${eventType}; refund is already ${refundTransaction.status}`
+    );
+    return;
+  }
+
+  refundTransaction.status = newStatus;
+  refundTransaction.metadata = {
+    ...refundTransaction.metadata,
+    paystackRefundId: data.id
+      ? String(data.id)
+      : refundTransaction.metadata.paystackRefundId,
+    paystackRefundStatus: data.status || eventType.replace('refund.', ''),
+    processingStatus: eventType
+  };
+
+  if (newStatus === 'success') {
+    refundTransaction.refundedAt = new Date();
+    refundTransaction.processedAt = new Date();
+  }
+
+  if (newStatus === 'failed') {
+    refundTransaction.failedAt = new Date();
+    refundTransaction.failureReason =
+      data.failure_reason || data.message || 'Paystack refund failed';
+  }
+
+  await refundTransaction.save();
+
+  console.log(
+    `[Webhook] Refund ${newStatus}: ${refundReference}`
+  );
+}
 // ==========================================
 // WITHDRAWAL
 // ==========================================

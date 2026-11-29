@@ -1,6 +1,12 @@
 const crypto = require('crypto');
 
-jest.mock('../models', () => ({}));
+jest.mock('../models', () => ({
+  Transaction: {
+    findOne: jest.fn(),
+    findById: jest.fn()
+  }
+}));
+
 jest.mock('../services/notificationService', () => ({}));
 jest.mock('../services/escrowService', () => ({
   releaseEscrow: jest.fn()
@@ -8,6 +14,7 @@ jest.mock('../services/escrowService', () => ({
 jest.mock('axios', () => ({}));
 
 const paymentController = require('../controllers/paymentController');
+const { Transaction } = require('../models');
 
 const TEST_SECRET = 'trustedhand-jest-test-secret-only';
 
@@ -101,5 +108,59 @@ describe('Paystack webhook signature validation', () => {
 
     expect(res.status).toHaveBeenCalledWith(200);
     expect(res.json).toHaveBeenCalledWith({ received: true });
+  });
+
+
+  test('processes a confirmed Paystack refund event', async () => {
+    const refundTransaction = {
+      _id: 'refund-123',
+      type: 'refund',
+      status: 'processing',
+      metadata: {
+        originalTransactionId: 'payment-123',
+        paystackRefundReference: 'THR-refund-123'
+      },
+      save: jest.fn().mockResolvedValue(true)
+    };
+
+    const originalTransaction = {
+      _id: 'payment-123',
+      type: 'payment',
+      paystackReference: 'TH-payment-123'
+    };
+
+    Transaction.findOne.mockResolvedValue(refundTransaction);
+    Transaction.findById.mockResolvedValue(originalTransaction);
+
+    const body = Buffer.from(JSON.stringify({
+      event: 'refund.processed',
+      data: {
+        id: 98765,
+        refund_reference: 'THR-refund-123',
+        transaction_reference: 'TH-payment-123',
+        status: 'processed'
+      }
+    }));
+
+    const signature = crypto
+      .createHmac('sha512', TEST_SECRET)
+      .update(body)
+      .digest('hex');
+
+    const req = {
+      headers: { 'x-paystack-signature': signature },
+      body
+    };
+    const res = createResponse();
+
+    await paymentController.webhook(req, res);
+
+    expect(Transaction.findOne).toHaveBeenCalledWith({
+      type: 'refund',
+      'metadata.paystackRefundReference': 'THR-refund-123'
+    });
+    expect(refundTransaction.status).toBe('success');
+    expect(refundTransaction.save).toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(200);
   });
 });

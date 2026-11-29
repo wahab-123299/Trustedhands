@@ -30,7 +30,7 @@ const transactionSchema = new mongoose.Schema({
     min: [0.01, 'Amount must be positive'],
       validate: {
         validator: function(value) {
-          return this.type === 'payout' || value >= 1000;
+          return ['payout', 'refund'].includes(this.type) || value >= 1000;
         },
         message: 'Payment amount must be at least ₦1,000'
       },
