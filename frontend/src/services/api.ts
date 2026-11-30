@@ -1000,9 +1000,6 @@ export const disputeApi = {
 
   getAllDisputes: (params?: { status?: string; page?: number }) => 
     api.get('/jobs/admin/disputes', { params }),
-
-  resolveDispute: (disputeId: string, resolution: any) => 
-    api.put(`/jobs/admin/disputes/${disputeId}/resolve`, resolution),
 };
 
 export const adminApi = {
