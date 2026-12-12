@@ -25,6 +25,10 @@ jest.mock('../models/User', () => ({
   findById: jest.fn()
 }));
 
+jest.mock('../models/Favorite', () => ({
+  findOneAndUpdate: jest.fn().mockResolvedValue({})
+}));
+
 jest.mock('../models/Milestone', () => ({
   findById: jest.fn(),
   find: jest.fn()

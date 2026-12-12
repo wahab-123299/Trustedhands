@@ -4,6 +4,7 @@ const NotificationService = require('../services/notificationService');
 const Application = require('../models/Application');
 const { validationResult } = require('express-validator');
 const mongoose = require('mongoose');
+const Favorite = require('../models/Favorite');
 
 // ==========================================
 // GET ALL JOBS (Public - with filters)
@@ -946,7 +947,7 @@ exports.startJob = async (req, res) => {
 exports.completeJob = async (req, res) => {
   try {
     const { id } = req.params;
-    const job = await Job.findById(id);
+    let job = await Job.findById(id);
 
     if (!job) {
       return res.status(404).json({
@@ -969,7 +970,16 @@ exports.completeJob = async (req, res) => {
     }
 
     const isCustomer = job.customerId.toString() === req.user._id.toString();
+
     const isArtisan = job.artisanId?.toString() === req.user._id.toString();
+
+    const confirmationField = isCustomer
+      ? 'customerConfirmed'
+      : 'artisanConfirmed';
+
+    const confirmationAtField = isCustomer
+      ? 'customerConfirmedAt'
+      : 'artisanConfirmedAt';
 
     if (!isCustomer && !isArtisan) {
       return res.status(403).json({
@@ -981,33 +991,87 @@ exports.completeJob = async (req, res) => {
       });
     }
 
-    if (isCustomer) {
-      await job.confirmByCustomer();
-    } else {
-      await job.confirmByArtisan();
+    // Complete the job and update Favorite in one transaction.
+    let didCompleteJob = false;
+    let confirmationConflict = false;
+
+    const session = await mongoose.startSession();
+
+    try {
+      await session.withTransaction(async () => {
+        didCompleteJob = false;
+        confirmationConflict = false;
+
+        const currentJob = await Job.findById(id).session(session);
+
+        if (
+          !currentJob ||
+          currentJob.status !== 'in_progress' ||
+          currentJob[confirmationField] === true ||
+          (isCustomer &&
+            currentJob.customerId.toString() !== req.user._id.toString()) ||
+          (isArtisan &&
+            currentJob.artisanId?.toString() !== req.user._id.toString())
+        ) {
+          confirmationConflict = true;
+          return;
+        }
+
+        currentJob[confirmationField] = true;
+        currentJob[confirmationAtField] = new Date();
+
+        if (
+          currentJob.customerConfirmed &&
+          currentJob.artisanConfirmed
+        ) {
+          currentJob.status = 'completed';
+          currentJob.completedAt = new Date();
+
+          await Favorite.findOneAndUpdate(
+            {
+              customerId: currentJob.customerId,
+              artisanId: currentJob.artisanId
+            },
+            {
+              $set: {
+                hiredBefore: true,
+                lastInteractedAt: new Date()
+              },
+              $inc: {
+                hireCount: 1
+              }
+            },
+            {
+              upsert: true,
+              runValidators: true,
+              session
+            }
+          );
+
+          didCompleteJob = true;
+        }
+
+        await currentJob.save({ session });
+        job = currentJob;
+      });
+
+    } finally {
+      await session.endSession();
     }
 
-    // Update hiredBefore in favorites
-    try {
-      const Favorite = require('../models/Favorite');
-      await Favorite.findOneAndUpdate(
-        { customerId: job.customerId, artisanId: job.artisanId },
-        {
-          $set: {
-            hiredBefore: true,
-            lastInteractedAt: new Date()
-          },
-          $inc: { hireCount: 1 }
-        },
-        { upsert: true }
-      );
-    } catch (e) {
-      console.error('[completeJob] Favorite update failed:', e.message);
+    if (confirmationConflict) {
+      return res.status(409).json({
+        success: false,
+        error: {
+          code: 'CONFIRMATION_CONFLICT',
+          message: 'This confirmation has already been submitted or the job is no longer in progress.'
+        }
+      });
     }
 
     // Notify both parties when job is completed
     try {
-      if (job.status === 'completed') {
+      if (didCompleteJob) {
         const customer = await User.findById(job.customerId);
         const artisan = await User.findById(job.artisanId);
 

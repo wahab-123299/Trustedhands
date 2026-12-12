@@ -3,6 +3,7 @@ const Job = require('../models/Job');
 const Transaction = require('../models/Transaction');
 const Wallet = require('../models/Wallet');
 const User = require('../models/User');
+const Favorite = require('../models/Favorite');
 const notificationService = require('../services/notificationService');
 const { AppError } = require('../utils/errorHandler');
 const Milestone = require('../models/Milestone');
@@ -812,6 +813,9 @@ async function releaseMilestonePaymentInTransaction(
     );
   }
 
+  const jobWasAlreadyCompleted = job.status === 'completed';
+  const jobJustCompleted = allReleased && !jobWasAlreadyCompleted;
+
   if (allReleased && Math.abs(totalReleased - Number(job.budget)) > 0.01) {
     throw new AppError(
       'INVALID_STATUS',
@@ -834,6 +838,29 @@ async function releaseMilestonePaymentInTransaction(
     originalFunding.releasedAt = now;
 
     await originalFunding.save({ session });
+
+    if (jobJustCompleted) {
+      await Favorite.findOneAndUpdate(
+        {
+          customerId: job.customerId,
+          artisanId: job.artisanId
+        },
+        {
+          $set: {
+            hiredBefore: true,
+            lastInteractedAt: now
+          },
+          $inc: {
+            hireCount: 1
+          }
+        },
+        {
+          upsert: true,
+          runValidators: true,
+          session
+        }
+      );
+    }
   } else {
     job.paymentStatus = 'partially_released';
   }
@@ -845,9 +872,10 @@ async function releaseMilestonePaymentInTransaction(
     milestone,
     payout,
     job,
-    jobCompleted: allReleased
+    jobCompleted: jobJustCompleted
   };
 }
+
 // ==========================================
 // STEP 3: Create routes/milestoneRoutes.js
 // ==========================================
@@ -920,4 +948,3 @@ module.exports = {
   requestRevision: exports.requestRevision,
   getMilestoneProgress: exports.getMilestoneProgress
 };
-

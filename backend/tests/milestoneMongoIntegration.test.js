@@ -12,10 +12,11 @@ const Wallet = require('../models/Wallet');
 const Milestone = require('../models/Milestone');
 const notificationService = require('../services/notificationService');
 const milestoneController = require('../controllers/milestoneController');
+const Favorite = require('../models/Favorite');
 
 const TEST_DATABASE = 'trustedhand_test';
 
-const models = [User, Job, Transaction, Wallet, Milestone];
+const models = [User, Job, Transaction, Wallet, Milestone, Favorite];
 
 let replicaSet;
 
@@ -188,6 +189,14 @@ describe('Real MongoDB milestone transaction integration', () => {
     expect(wallet.pendingBalance).toBe(0);
     expect(wallet.balance).toBe(9000);
     expect(wallet.transactions).toHaveLength(1);
+
+    const favorite = await Favorite.findOne({
+      customerId: scenario.customer._id,
+      artisanId: scenario.artisan._id
+    });
+
+    expect(favorite).not.toBeNull();
+    expect(favorite.hireCount).toBe(1);
     expect(wallet.transactions[0].type).toBe('debit');
     expect(wallet.transactions[0].transaction.toString()).toBe(
       payout._id.toString()
@@ -203,6 +212,7 @@ describe('Real MongoDB milestone transaction integration', () => {
     const job = await Job.findById(scenario.job._id);
     expect(job.paymentStatus).toBe('released');
     expect(job.status).toBe('completed');
+
 
     const funding = await Transaction.findById(scenario.funding._id);
     expect(funding.status).toBe('released');
@@ -269,6 +279,13 @@ describe('Real MongoDB milestone transaction integration', () => {
     expect(job.status).toBe('in_progress');
     expect(job.paymentStatus).toBe('paid');
 
+    const favoriteCount = await Favorite.countDocuments({
+      customerId: scenario.customer._id,
+      artisanId: scenario.artisan._id
+    });
+
+    expect(favoriteCount).toBe(0);
+
     const funding = await Transaction.findById(scenario.funding._id);
     expect(funding.status).toBe('success');
   });
@@ -325,5 +342,12 @@ describe('Real MongoDB milestone transaction integration', () => {
     expect(wallet.pendingBalance).toBe(0);
     expect(wallet.balance).toBe(9000);
     expect(wallet.transactions).toHaveLength(1);
+    const favorite = await Favorite.findOne({
+      customerId: scenario.customer._id,
+      artisanId: scenario.artisan._id
+    });
+
+    expect(favorite).not.toBeNull();
+    expect(favorite.hireCount).toBe(1);
   });
 });

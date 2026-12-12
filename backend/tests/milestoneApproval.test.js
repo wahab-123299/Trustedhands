@@ -13,8 +13,8 @@ jest.mock('../models/Wallet', () => ({
   findOneAndUpdate: jest.fn()
 }));
 
-jest.mock('../models/User', () => ({
-  findById: jest.fn()
+jest.mock('../models/Favorite', () => ({
+  findOneAndUpdate: jest.fn().mockResolvedValue({})
 }));
 
 jest.mock('../models/Milestone', () => ({
