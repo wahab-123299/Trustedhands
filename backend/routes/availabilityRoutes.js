@@ -26,7 +26,7 @@ router.post('/book', authenticate, async (req, res, next) => {
     res.json(result);
   } catch (error) {
     next(error);
-  });
+  }
 });
 
 router.post('/cancel', authenticate, async (req, res, next) => {
@@ -39,7 +39,7 @@ router.post('/cancel', authenticate, async (req, res, next) => {
     res.json(result);
   } catch (error) {
     next(error);
-  });
+  }
 });
 
 module.exports = router;

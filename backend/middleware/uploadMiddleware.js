@@ -28,7 +28,7 @@ const identityDocumentUpload = multer({
   limits: {
     fileSize: 5 * 1024 * 1024,
     files: 1
-  });
+  }
 });
 
 // File filter
@@ -48,7 +48,7 @@ const upload = multer({
   limits: {
     fileSize: 2 * 1024 * 1024, // 2MB limit
     files: 6 // Maximum 6 files
-  });
+  }
 });
 
 // Upload single file

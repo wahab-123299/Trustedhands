@@ -748,16 +748,16 @@ export const jobApi = {
 
   deleteJob: (id: string) => api.delete<ApiResponse<void>>(`/jobs/${id}`),
 
-  accept: (id: string) => api.put<ApiResponse<{ job: any }>>(`/jobs/${id}/accept`),
+  
 
   acceptApplication: (applicationId: string) => api.post(`/jobs/applications/${applicationId}/accept`),
 
-  start: (id: string) => api.put<ApiResponse<{ job: any }>>(`/jobs/${id}/start`),
+  start: (id: string) => api.post<ApiResponse<{ job: any }>>(`/jobs/${id}/start`),
 
-  complete: (id: string) => api.put<ApiResponse<{ job: any }>>(`/jobs/${id}/complete`),
+  complete: (id: string) => api.post<ApiResponse<{ job: any }>>(`/jobs/${id}/complete`),
 
   confirmCompletion: (id: string, data?: { rating?: number; comment?: string }) => 
-    api.put<ApiResponse<{ job: any }>>(`/jobs/${id}/confirm-completion`, data),
+    api.post<ApiResponse<{ job: any }>>(`/jobs/${id}/confirm-completion`, data),
 
   cancel: (id: string, reason?: string) => api.put<ApiResponse<{ job: any }>>(`/jobs/${id}/cancel`, { reason }),
 
@@ -968,8 +968,6 @@ export const jobFraudApi = {
   getApplications: (id: string) =>
     api.get<ApiResponse<{ applications: any[] }>>(`/jobs/${id}/applications`),
 
-  acceptJob: (id: string) =>
-    api.post<ApiResponse<{ job: FraudJob }>>(`/jobs/${id}/accept`),
 
   startJob: (id: string) =>
     api.post<ApiResponse<{ job: FraudJob }>>(`/jobs/${id}/start`),
@@ -1005,6 +1003,14 @@ export const disputeApi = {
 export const adminApi = {
   getStats: () => api.get('/admin/dashboard'),
 
+  getTransfers: (params?: {
+    page?: number;
+    limit?: number;
+    status?: string;
+    startDate?: string;
+    endDate?: string;
+  }) => api.get('/admin/transfers', { params }),
+
   getUsers: (params?: { page?: number; limit?: number; search?: string; role?: string; isActive?: string }) => 
     api.get('/admin/users', { params }),
   getUserById: (id: string) => api.get(`/admin/users/${id}`),
@@ -1019,8 +1025,16 @@ export const adminApi = {
   getAllArtisans: (params?: { page?: number; limit?: number }) => 
     api.get('/admin/artisans', { params }),
 
-  getTransactions: (params?: { page?: number; limit?: number; type?: string; status?: string; startDate?: string; endDate?: string }) =>
-    api.get('/admin/transactions', { params }),
+    getAuditLogs: (params?: {
+      page?: number;
+      limit?: number;
+      action?: string;
+      targetType?: string;
+      adminId?: string;
+      status?: string;
+      startDate?: string;
+      endDate?: string;
+    }) => api.get('/admin/audit-logs', { params }),
 
   getDisputes: (params?: { status?: string; page?: number; limit?: number }) =>
     api.get('/admin/disputes', { params }),

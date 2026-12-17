@@ -4,9 +4,12 @@ const Transaction = require('../models/Transaction');
 const Wallet = require('../models/Wallet');
 const ArtisanProfile = require('../models/ArtisanProfile');
 const Application = require('../models/Application');
+const AuditLog = require('../models/AuditLog');
+const Favorite = require('../models/Favorite');
 const NotificationService = require('../services/notificationService');
 const { releaseEscrow } = require('../services/escrowService');
 const { processRefund } = require('../services/refundService');
+const { recordAuditLog } = require('../services/auditLogService');
 const { AppError } = require('../utils/errorHandler');
 const mongoose = require('mongoose');
 
@@ -101,7 +104,24 @@ exports.getAllUsers = async (req, res, next) => {
 
     const skip = (parseInt(page) - 1) * parseInt(limit);
     const [users, total] = await Promise.all([
-      User.find(query).select('-password -refreshTokens -blacklistedTokens').sort({ createdAt: -1 }).skip(skip).limit(parseInt(limit)).lean(),
+      User.find(query)
+        .schemaLevelProjections(false)
+        .select({
+          password: 0,
+          refreshTokens: 0,
+          blacklistedTokens: 0,
+          emailVerificationToken: 0,
+          emailVerificationExpires: 0,
+          passwordResetToken: 0,
+          passwordResetExpires: 0,
+          socketId: 0,
+          googleId: 0,
+          facebookId: 0
+        })
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(parseInt(limit))
+        .lean(),
       User.countDocuments(query)
     ]);
 
@@ -148,15 +168,58 @@ exports.getAllUsers = async (req, res, next) => {
 // ACTIVATE/DEACTIVATE USER
 // ==========================================
 exports.toggleUserStatus = async (req, res, next) => {
-  try {
-    const { userId } = req.params;
-    const { isActive } = req.body;
-    const user = await User.findByIdAndUpdate(userId, { isActive }, { new: true }).select('-password -refreshTokens -blacklistedTokens');
-    if (!user) throw new AppError('NOT_FOUND', 'User not found');
+  const session = await mongoose.startSession();
 
-    res.json({ success: true, message: `User ${isActive ? 'activated' : 'deactivated'}`, data: { user } });
+  try {
+   const { userId } = req.params;
+   const { isActive } = req.body;
+
+    if (!mongoose.isValidObjectId(userId)) {
+      throw new AppError('VALIDATION_ERROR', 'Invalid user ID');
+    }
+
+    if (typeof isActive !== 'boolean') {
+      throw new AppError('VALIDATION_ERROR', 'isActive must be a boolean');
+    }
+
+
+    let user;
+
+    await session.withTransaction(async () => {
+      user = await User.findByIdAndUpdate(
+        userId,
+        { isActive },
+        { new: true, session }
+      );
+
+
+
+      if (!user) {
+        throw new AppError('NOT_FOUND', 'User not found');
+      }
+
+      await recordAuditLog({
+        adminId: req.user._id,
+        action: isActive ? 'user_activated' : 'user_deactivated',
+        targetType: 'user',
+        targetId: user._id,
+        details: {
+          isActive: user.isActive
+        },
+        ipAddress: req.ip || null,
+        session
+      });
+    });
+
+    res.json({
+      success: true,
+      message: `User ${isActive ? 'activated' : 'deactivated'}`,
+      data: { user: user.toJSON() }
+    });
   } catch (error) {
     next(error);
+  } finally {
+    await session.endSession();
   }
 };
 
@@ -184,6 +247,135 @@ exports.getAllTransactions = async (req, res, next) => {
     res.json({
       success: true,
       data: { transactions, pagination: { page: parseInt(page), limit: parseInt(limit), total, pages: Math.ceil(total / parseInt(limit)) } }
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ==========================================
+// GET ALL TRANSFERS (Admin)
+// ==========================================
+exports.getAllTransfers = async (req, res, next) => {
+  try {
+    const {
+      page = 1,
+      limit = 20,
+      status,
+      startDate,
+      endDate
+    } = req.query;
+
+    const parsedPage = Number(page);
+    const parsedLimit = Number(limit);
+
+    if (
+      !Number.isInteger(parsedPage) ||
+      parsedPage < 1 ||
+      !Number.isInteger(parsedLimit) ||
+      parsedLimit < 1 ||
+      parsedLimit > 100
+    ) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Page must be positive and limit must be between 1 and 100'
+      );
+    }
+
+    const allowedStatuses = [
+      'pending',
+      'processing',
+      'success',
+      'failed',
+      'refunded',
+      'withdrawn',
+      'released',
+      'cancelled',
+      'reversed'
+    ];
+
+    const query = { type: 'withdrawal' };
+
+    if (status) {
+      if (!allowedStatuses.includes(status)) {
+        throw new AppError('VALIDATION_ERROR', 'Invalid transfer status');
+      }
+      query.status = status;
+    }
+
+    if (startDate || endDate) {
+      query.createdAt = {};
+
+      if (startDate) {
+        const start = new Date(startDate);
+        if (Number.isNaN(start.getTime())) {
+          throw new AppError('VALIDATION_ERROR', 'Invalid start date');
+        }
+        query.createdAt.$gte = start;
+      }
+
+      if (endDate) {
+        const end = /^\d{4}-\d{2}-\d{2}$/.test(endDate)
+          ? new Date(`${endDate}T23:59:59.999`)
+          : new Date(endDate);
+
+        if (Number.isNaN(end.getTime())) {
+          throw new AppError('VALIDATION_ERROR', 'Invalid end date');
+        }
+        query.createdAt.$lte = end;
+      }
+
+      if (
+        query.createdAt.$gte &&
+        query.createdAt.$lte &&
+        query.createdAt.$gte > query.createdAt.$lte
+      ) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Start date cannot be later than end date'
+        );
+      }
+    }
+
+    const skip = (parsedPage - 1) * parsedLimit;
+
+    const [transfers, total] = await Promise.all([
+      Transaction.find(query)
+        .select(
+          '_id payeeId amount netAmount status paystackTransferReference paystackTransferId createdAt processedAt failedAt failureReason metadata'
+        )
+        .populate('payeeId', 'fullName email')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(parsedLimit)
+        .lean(),
+
+      Transaction.countDocuments(query)
+    ]);
+
+    const safeTransfers = transfers.map((transfer) => {
+      const { metadata = {}, ...safeTransfer } = transfer;
+
+      return {
+        ...safeTransfer,
+        bankName: metadata.bankName || null,
+        accountNumberLast4: metadata.accountNumber
+          ? String(metadata.accountNumber).slice(-4)
+          : null
+      };
+    });
+
+    res.json({
+      success: true,
+      data: {
+        transfers: safeTransfers,
+        pagination: {
+          page: parsedPage,
+          limit: parsedLimit,
+          total,
+          pages: Math.ceil(total / parsedLimit)
+        }
+      }
     });
   } catch (error) {
     next(error);
@@ -239,7 +431,9 @@ exports.resolveDispute = async (req, res, next) => {
     if (!validResolutions.includes(resolution)) throw new AppError('VALIDATION_ERROR', 'Invalid resolution type');
 
     const job = await Job.findById(jobId).session(session);
+
     if (!job) throw new AppError('NOT_FOUND', 'Job not found');
+    const jobWasAlreadyCompleted = job.status === 'completed';
     if (!job.dispute || job.dispute.status !== 'pending') throw new AppError('INVALID_STATUS', 'No active dispute found for this job');
 
     job.dispute.status = 'resolved';
@@ -309,6 +503,47 @@ exports.resolveDispute = async (req, res, next) => {
     resolution === 'compromise'
   ) {
     job.status = 'completed';
+  }
+
+  await recordAuditLog({
+    adminId,
+    action: 'dispute_resolved',
+    targetType: 'dispute',
+    targetId: job._id,
+    details: {
+      resolution,
+      refundAmount: amountToRefund
+    },
+      ipAddress: req.ip || null,
+      session
+    });
+
+
+  // Record the hire only when this dispute resolution completes the job.
+  if (
+    job.status === 'completed' &&
+    !jobWasAlreadyCompleted
+  ) {
+    await Favorite.findOneAndUpdate(
+      {
+        customerId: job.customerId,
+        artisanId: job.artisanId
+      },
+      {
+        $set: {
+          hiredBefore: true,
+          lastInteractedAt: new Date()
+        },
+        $inc: {
+          hireCount: 1
+        }
+      },
+      {
+        upsert: true,
+        runValidators: true,
+        session
+      }
+    );
   }
 
   // Save inside the existing MongoDB transaction.
@@ -564,48 +799,84 @@ exports.getPendingVerifications = async (req, res, next) => {
 // VERIFY OR REJECT ARTISAN
 // ==========================================
 exports.verifyArtisan = async (req, res, next) => {
+  const session = await mongoose.startSession();
+
   try {
     const { id } = req.params;
     const { action, reason } = req.body;
 
-    const profile = await ArtisanProfile.findById(id);
-    if (!profile) throw new AppError('NOT_FOUND', 'Artisan profile not found');
-
-    if (action === 'approve') {
-      profile.idVerification.isVerified = true;
-      profile.idVerification.verifiedAt = new Date();
-      profile.idVerification.verifiedBy = req.user._id;
-      profile.idVerification.rejectionReason = null;
-      await profile.save();
-
-      if (profile.userId) {
-        await User.findByIdAndUpdate(profile.userId, {
-          isIdentityVerified: true,
-          isVerified: true
-        });
-      }
-
-
-      res.json({ success: true, message: 'Artisan verified successfully', data: { profile } });
-    } else if (action === 'reject') {
-      profile.idVerification.isVerified = false;
-      profile.idVerification.rejectedAt = new Date();
-      profile.idVerification.rejectionReason = reason || 'Verification rejected';
-      profile.idVerification.verifiedBy = req.user._id;
-      await profile.save();
-      if (profile.userId) {
-        await User.findByIdAndUpdate(profile.userId, {
-          isIdentityVerified: false,
-          isVerified: false
-        });
-      }
-
-      res.json({ success: true, message: 'Verification rejected', data: { profile } });
-    } else {
-      throw new AppError('VALIDATION_ERROR', 'Invalid action. Use approve or reject');
+    if (!mongoose.isValidObjectId(id)) {
+      throw new AppError('VALIDATION_ERROR', 'Invalid artisan profile ID');
     }
+    let profile;
+
+    await session.withTransaction(async () => {
+      profile = await ArtisanProfile.findById(id).session(session);
+
+      if (!profile) {
+        throw new AppError('NOT_FOUND', 'Artisan profile not found');
+      }
+
+      if (action === 'approve') {
+        profile.idVerification.isVerified = true;
+        profile.idVerification.verifiedAt = new Date();
+        profile.idVerification.verifiedBy = req.user._id;
+        profile.idVerification.rejectionReason = null;
+      } else if (action === 'reject') {
+        profile.idVerification.isVerified = false;
+        profile.idVerification.rejectedAt = new Date();
+        profile.idVerification.rejectionReason =
+          reason || 'Verification rejected';
+        profile.idVerification.verifiedBy = req.user._id;
+      } else {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Invalid action. Use approve or reject'
+        );
+      }
+
+      await profile.save({ session });
+
+      if (profile.userId) {
+        await User.findByIdAndUpdate(
+          profile.userId,
+          {
+            isIdentityVerified: action === 'approve',
+            isVerified: action === 'approve'
+          },
+          { session }
+        );
+      }
+
+      await recordAuditLog({
+        adminId: req.user._id,
+        action: action === 'approve'
+          ? 'artisan_verification_approved'
+          : 'artisan_verification_rejected',
+        targetType: 'artisan',
+        targetId: profile._id,
+        details: action === 'approve'
+          ? { decision: 'approve' }
+          : {
+              decision: 'reject',
+              reason: profile.idVerification.rejectionReason
+            },
+        ipAddress: req.ip || null,
+        session
+      });
+    });
+
+    res.json({
+      success: true,
+      message: action === 'approve'
+        ? 'Artisan verified successfully'
+        : 'Verification rejected',
+      data: { profile }
+    });
   } catch (error) {
     next(error);
+  } finally {
+    await session.endSession();
   }
 };
 
@@ -662,6 +933,156 @@ exports.getAllArtisans = async (req, res, next) => {
       data: {
         artisans: enriched,
         pagination: { page, limit, total, pages: Math.ceil(total / limit) }
+      }
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// ==========================================
+// GET ADMIN AUDIT LOGS
+// ==========================================
+exports.getAuditLogs = async (req, res, next) => {
+  try {
+    const {
+      page = 1,
+      limit = 20,
+      action,
+      targetType,
+      adminId,
+      status,
+      startDate,
+      endDate
+    } = req.query;
+
+    const parsedPage = Number(page);
+    const parsedLimit = Number(limit);
+
+    if (
+      !Number.isInteger(parsedPage) ||
+      parsedPage < 1 ||
+      !Number.isInteger(parsedLimit) ||
+      parsedLimit < 1 ||
+      parsedLimit > 100
+    ) {
+      throw new AppError(
+        'VALIDATION_ERROR',
+        'Page must be a positive integer and limit must be between 1 and 100'
+      );
+    }
+
+    const query = {};
+
+    if (action) {
+      if (typeof action !== 'string' || action.length > 100) {
+        throw new AppError('VALIDATION_ERROR', 'Invalid audit action filter');
+      }
+      query.action = action.trim();
+    }
+
+    const allowedTargetTypes = [
+      'user',
+      'artisan',
+      'job',
+      'dispute',
+      'transaction',
+      'refund',
+      'wallet',
+      'system',
+      'press_article'
+    ];
+
+    if (targetType) {
+      if (!allowedTargetTypes.includes(targetType)) {
+        throw new AppError('VALIDATION_ERROR', 'Invalid target type filter');
+      }
+      query.targetType = targetType;
+    }
+
+    if (adminId) {
+      if (!mongoose.isValidObjectId(adminId)) {
+        throw new AppError('VALIDATION_ERROR', 'Invalid administrator ID');
+      }
+      query.adminId = adminId;
+    }
+
+    if (status) {
+      if (!['success', 'failure'].includes(status)) {
+        throw new AppError('VALIDATION_ERROR', 'Invalid audit status filter');
+      }
+      query.status = status;
+    }
+
+    if (startDate || endDate) {
+      query.createdAt = {};
+
+      if (startDate) {
+        const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(startDate);
+        const parsedStartDate = new Date(startDate);
+
+        if (
+          Number.isNaN(parsedStartDate.getTime()) ||
+          (isDateOnly && parsedStartDate.toISOString().slice(0, 10) !== startDate)
+        ) {
+          throw new AppError('VALIDATION_ERROR', 'Invalid start date');
+        }
+
+        query.createdAt.$gte = parsedStartDate;
+      }
+
+      if (endDate) {
+        const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(endDate);
+        const parsedEndDate = new Date(
+          isDateOnly ? `${endDate}T23:59:59.999Z` : endDate
+        );
+
+        if (
+          Number.isNaN(parsedEndDate.getTime()) ||
+          (isDateOnly && parsedEndDate.toISOString().slice(0, 10) !== endDate)
+        ) {
+          throw new AppError('VALIDATION_ERROR', 'Invalid end date');
+        }
+
+        query.createdAt.$lte = parsedEndDate;
+      }
+
+      if (
+        query.createdAt.$gte &&
+        query.createdAt.$lte &&
+        query.createdAt.$gte > query.createdAt.$lte
+      ) {
+        throw new AppError(
+          'VALIDATION_ERROR',
+          'Start date cannot be later than end date'
+        );
+      }
+    }
+
+    const skip = (parsedPage - 1) * parsedLimit;
+
+    const [auditLogs, total] = await Promise.all([
+      AuditLog.find(query)
+        .select('adminId action targetType targetId details status ipAddress createdAt')
+        .populate('adminId', 'fullName email')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(parsedLimit)
+        .lean(),
+
+      AuditLog.countDocuments(query)
+    ]);
+
+    res.json({
+      success: true,
+      data: {
+        auditLogs,
+        pagination: {
+          page: parsedPage,
+          limit: parsedLimit,
+          total,
+          pages: Math.ceil(total / parsedLimit)
+        }
       }
     });
   } catch (error) {

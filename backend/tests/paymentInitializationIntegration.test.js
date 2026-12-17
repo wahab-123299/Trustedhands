@@ -247,7 +247,13 @@ describe('Real MongoDB payment initialization', () => {
       'https://checkout.paystack.com/exact-test-session'
     );
     expect(transaction.accessCode).toBe('exact-test-access-code');
+    expect(transaction.refundReservedKobo).toBe(0);
+    expect(transaction.refundedKobo).toBe(0);
+    expect(transaction.refundAccountingVersion).toBe(1);
   });
+
+
+
 
   test('reuses the original Paystack authorization URL without creating another session', async () => {
     const scenario = await createPaymentJob();

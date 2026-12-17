@@ -195,6 +195,7 @@ describe('Real MongoDB customer payment funding', () => {
     const res = await sendChargeSuccess(scenario.reference);
 
     expect(res.status).toHaveBeenCalledWith(200);
+
     expect(res.json).toHaveBeenCalledWith({ received: true });
 
     const transaction = await Transaction.findById(scenario.funding._id);

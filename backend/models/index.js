@@ -2,6 +2,7 @@
 const User = require('./User');
 const ArtisanProfile = require('./ArtisanProfile');
 const Job = require('./Job');
+const AuditLog = require('./AuditLog');
 const Transaction = require('./Transaction');
 const Wallet = require('./Wallet');
 const Conversation = require('./Conversation');
@@ -15,6 +16,7 @@ module.exports = {
   User,
   ArtisanProfile,
   Job,
+  AuditLog,
   Transaction,
   Wallet,
   Conversation,

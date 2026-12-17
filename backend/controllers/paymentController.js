@@ -756,6 +756,9 @@ exports.initializePayment = async (req, res, next) => {
         amount,
         type: 'payment',
         status: 'pending',
+        refundReservedKobo: 0,
+        refundedKobo: 0,
+        refundAccountingVersion: 1,
         description: `Payment for job: ${job.title}`,
         metadata: {
           ...metadata,
@@ -1564,44 +1567,6 @@ async function handleRefundEvent(eventType, data) {
   const refundReference = data.refund_reference;
   const originalReference = data.transaction_reference;
 
-  // Never guess which refund to update.
-  if (!refundReference) {
-    console.log(
-      `[Webhook] Refund event ${eventType} has no refund reference; awaiting reconciliation`
-    );
-    return;
-  }
-
-  const refundTransaction = await Transaction.findOne({
-    type: 'refund',
-    'metadata.paystackRefundReference': refundReference
-  });
-
-  if (!refundTransaction) {
-    console.error(
-      `[Webhook] Refund transaction not found: ${refundReference}`
-    );
-    return;
-  }
-
-  const originalTransaction = await Transaction.findById(
-    refundTransaction.metadata?.originalTransactionId
-  );
-
-  if (
-    !originalTransaction ||
-    originalTransaction.type !== 'payment' ||
-    (
-      originalReference &&
-      originalTransaction.paystackReference !== originalReference &&
-      originalTransaction.paystackTransactionId !== originalReference
-    )
-  ) {
-    throw new Error(
-      `Original payment mismatch for refund: ${refundReference}`
-    );
-  }
-
   const statusMap = {
     'refund.pending': 'pending',
     'refund.processing': 'processing',
@@ -1614,43 +1579,195 @@ async function handleRefundEvent(eventType, data) {
 
   if (!newStatus) return;
 
-  // Do not allow an old webhook to reverse a completed refund.
-  if (
-    ['success', 'failed'].includes(refundTransaction.status) &&
-    refundTransaction.status !== newStatus
-  ) {
+  if (!refundReference) {
     console.log(
-      `[Webhook] Ignoring refund event ${eventType}; refund is already ${refundTransaction.status}`
+      `[Webhook] Refund event ${eventType} has no refund reference; awaiting reconciliation`
     );
     return;
   }
 
-  refundTransaction.status = newStatus;
-  refundTransaction.metadata = {
-    ...refundTransaction.metadata,
-    paystackRefundId: data.id
-      ? String(data.id)
-      : refundTransaction.metadata.paystackRefundId,
-    paystackRefundStatus: data.status || eventType.replace('refund.', ''),
-    processingStatus: eventType
-  };
+  const session = await Transaction.db.startSession();
 
-  if (newStatus === 'success') {
-    refundTransaction.refundedAt = new Date();
-    refundTransaction.processedAt = new Date();
+  try {
+    const refundUpdated = await session.withTransaction(async () => {
+      const refundTransaction = await Transaction.findOne({
+        type: 'refund',
+        $or: [
+          { paystackRefundReference: refundReference },
+          { 'metadata.paystackRefundReference': refundReference }
+        ]
+      }).session(session);
+
+      if (!refundTransaction) {
+        console.error(
+          `[Webhook] Refund transaction not found: ${refundReference}`
+        );
+        return;
+      }
+
+      const originalTransaction = await Transaction.findById(
+        refundTransaction.metadata?.originalTransactionId
+      ).session(session);
+
+      if (
+        !originalTransaction ||
+        originalTransaction.type !== 'payment' ||
+        (
+          originalReference &&
+          originalTransaction.paystackReference !== originalReference &&
+          originalTransaction.paystackTransactionId !== originalReference
+        )
+      ) {
+        throw new Error(
+          `Original payment mismatch for refund: ${refundReference}`
+        );
+      }
+
+      const terminalStatuses = ['success', 'failed', 'refunded'];
+
+      if (
+        refundTransaction.status === 'processing' &&
+        newStatus === 'pending'
+      ) {
+        console.log(
+          `[Webhook] Outdated pending refund event ignored: ${refundReference}`
+        );
+        return false;
+      }
+      if (terminalStatuses.includes(refundTransaction.status)) {
+        console.log(
+          `[Webhook] Duplicate or outdated refund event ignored: ${refundReference}`
+        );
+        return false;
+      }
+
+      if (refundTransaction.status === newStatus) {
+        console.log(
+          `[Webhook] Duplicate refund event ignored: ${refundReference}`
+        );
+        return false;
+      }
+
+      if (['success', 'failed'].includes(newStatus)) {
+        const amountKobo = Number(
+          refundTransaction.metadata?.refundAmountKobo
+        );
+
+        if (
+          !Number.isSafeInteger(amountKobo) ||
+          amountKobo <= 0
+        ) {
+          throw new Error(
+            `Invalid refund accounting amount: ${refundReference}`
+          );
+        }
+
+        const originalAmountKobo = originalTransaction.amount * 100;
+
+        if (
+          originalTransaction.refundAccountingVersion !== 1 ||
+          !Number.isSafeInteger(originalTransaction.refundReservedKobo) ||
+          !Number.isSafeInteger(originalTransaction.refundedKobo) ||
+          !Number.isSafeInteger(originalAmountKobo) ||
+          originalTransaction.refundReservedKobo < amountKobo ||
+          originalTransaction.refundedKobo < 0 ||
+          originalTransaction.refundReservedKobo +
+            originalTransaction.refundedKobo > originalAmountKobo
+        ) {
+          throw new Error(
+            `Refund accounting reservation missing or invalid: ${refundReference}`
+          );
+        }
+
+        const accountingUpdate = newStatus === 'success'
+          ? {
+              $inc: {
+                refundReservedKobo: -amountKobo,
+                refundedKobo: amountKobo
+              }
+            }
+          : {
+              $inc: {
+                refundReservedKobo: -amountKobo
+              }
+            };
+
+        const accountingResult = await Transaction.updateOne(
+          {
+            _id: originalTransaction._id,
+            type: 'payment',
+            refundAccountingVersion: 1,
+            refundReservedKobo: { $gte: amountKobo },
+            refundedKobo: { $type: 'number', $gte: 0 },
+            $expr: {
+              $lte: [
+                { $add: ['$refundReservedKobo', '$refundedKobo'] },
+                { $multiply: ['$amount', 100] }
+              ]
+            }
+          },
+          accountingUpdate,
+          { session }
+        );
+
+        if (accountingResult.modifiedCount !== 1) {
+          throw new Error(
+            `Refund accounting update failed: ${refundReference}`
+          );
+        }
+      }
+
+      const refundUpdate = {
+        $set: {
+          status: newStatus,
+          'metadata.paystackRefundId': data.id
+            ? String(data.id)
+            : refundTransaction.metadata?.paystackRefundId,
+          'metadata.paystackRefundStatus':
+            data.status || eventType.replace('refund.', ''),
+          'metadata.processingStatus': eventType
+        }
+      };
+
+      if (newStatus === 'success') {
+        refundUpdate.$set.refundedAt = new Date();
+        refundUpdate.$set.processedAt = new Date();
+      }
+
+      if (newStatus === 'failed') {
+        refundUpdate.$set.failedAt = new Date();
+        refundUpdate.$set.failureReason =
+          data.failure_reason ||
+          data.message ||
+          'Paystack refund failed';
+      }
+
+      const refundResult = await Transaction.updateOne(
+        {
+          _id: refundTransaction._id,
+          type: 'refund',
+          status: { $in: ['pending', 'processing'] }
+        },
+        refundUpdate,
+        { session }
+      );
+
+      if (refundResult.modifiedCount !== 1) {
+        throw new Error(
+          `Refund status update failed: ${refundReference}`
+        );
+      }
+
+      return true;
+    });
+    if (refundUpdated) {
+      console.log(
+        `[Webhook] Refund ${newStatus}: ${refundReference}`
+      );
+    }
+  } finally {
+    await session.endSession();
   }
-
-  if (newStatus === 'failed') {
-    refundTransaction.failedAt = new Date();
-    refundTransaction.failureReason =
-      data.failure_reason || data.message || 'Paystack refund failed';
-  }
-
-  await refundTransaction.save();
-
-  console.log(
-    `[Webhook] Refund ${newStatus}: ${refundReference}`
-  );
 }
 // ==========================================
 // WITHDRAWAL

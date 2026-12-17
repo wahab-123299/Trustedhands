@@ -112,7 +112,7 @@ const authLimiter = rateLimit({
   message: {
     success: false,
     error: { code: 'AUTH_RATE_LIMIT', message: 'Too many auth attempts. Please try again later.' }
-  });
+  }
 });
 app.use('/api/auth/login', authLimiter);
 app.use('/api/auth/register', authLimiter);
@@ -135,7 +135,7 @@ const mongoSanitizer = mongoSanitize({
   replaceWith: '_',
   onSanitize: ({ req, key }) => {
     console.warn(`Sanitized key: ${key} from IP: ${req.ip}`);
-  });
+  }
 });
 
 app.use((req, res, next) => {
@@ -151,9 +151,33 @@ app.use((req, res, next) => {
   return mongoSanitizer(req, res, next);
 });
 app.use((req, res, next) => {
-  if (req.originalUrl.split('?')[0] === '/api/payments/webhook') {
+  const requestPath = req.originalUrl.split('?')[0].replace(/\/+$/, '');
+
+  const isPressWriteRequest =
+    ['POST', 'PUT'].includes(req.method) &&
+    (requestPath === '/api/press' || /^\/api\/press\/[^/]+$/.test(requestPath));
+
+  if (isPressWriteRequest && req.body) {
+    const hasContent = Object.prototype.hasOwnProperty.call(req.body, 'content');
+    const originalContent = req.body.content;
+
+    if (hasContent) {
+      delete req.body.content;
+    }
+
+    return xss()(req, res, () => {
+      if (hasContent) {
+        req.body.content = originalContent;
+      }
+
+      next();
+    });
+  }
+
+  if (requestPath === '/api/payments/webhook') {
     return next();
   }
+
   return xss()(req, res, next);
 });
 const hppProtection = hpp({
@@ -280,6 +304,7 @@ app.use('/api/milestones', require('./routes/milestoneRoutes'));
 app.use('/api/admin', require('./routes/adminRoutes'));
 app.use('/api/press', require('./routes/pressRoutes')); // FIXED: Mounted press routes
 app.use('/api/health', require('./routes/healthRoutes')); // FIXED: Mounted health routes at /api/health
+app.use('/api/stats', require('./routes/statsRoutes'));
 
 // ============================================
 // ERROR HANDLING

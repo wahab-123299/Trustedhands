@@ -57,7 +57,7 @@ router.get('/test-email', async (req, res) => {
   } catch (err) {
     console.error('[Test Email]', err);
     res.status(500).json({ success: false, error: err.message });
-  });
+  }
 });
 
 // ==========================================

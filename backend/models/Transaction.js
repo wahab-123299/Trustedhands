@@ -87,6 +87,32 @@ const transactionSchema = new mongoose.Schema({
     type: String,
     trim: true
   },
+  paystackRefundReference: {
+    type: String,
+    index: true,
+    sparse: true,
+    trim: true
+  },
+  refundReservedKobo: {
+    type: Number,
+    min: 0,
+    validate: {
+      validator: Number.isSafeInteger,
+      message: 'Reserved refund amount must be a whole number of kobo'
+    }
+  },
+  refundedKobo: {
+    type: Number,
+    min: 0,
+    validate: {
+      validator: Number.isSafeInteger,
+      message: 'Refunded amount must be a whole number of kobo'
+    }
+  },
+  refundAccountingVersion: {
+    type: Number,
+    min: 1
+  },
   status: {
     type: String,
     enum: {

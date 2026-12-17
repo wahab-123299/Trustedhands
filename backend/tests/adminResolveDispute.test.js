@@ -1,4 +1,3 @@
-
 const mongoose = require('mongoose');
 const { MongoMemoryReplSet } = require('mongodb-memory-server');
 
@@ -17,6 +16,8 @@ jest.mock('../services/escrowService', () => ({
 const User = require('../models/User');
 const Job = require('../models/Job');
 const Transaction = require('../models/Transaction');
+const AuditLog = require('../models/AuditLog');
+const Favorite = require('../models/Favorite');
 
 const adminController = require('../controllers/adminController');
 const { processRefund } = require('../services/refundService');
@@ -49,13 +50,14 @@ beforeAll(async () => {
     serverSelectionTimeoutMS: 15000
   });
 
-  await Promise.all([
+ await Promise.all([
     User.init(),
     Job.init(),
-    Transaction.init()
+    Transaction.init(),
+    Favorite.init(),
+    AuditLog.init()
   ]);
 });
-
 afterAll(async () => {
   await mongoose.disconnect().catch(() => {});
 
@@ -68,12 +70,16 @@ beforeEach(async () => {
   await Promise.all([
     User.deleteMany({}),
     Job.deleteMany({}),
-    Transaction.deleteMany({})
+    Transaction.deleteMany({}),
+    Favorite.deleteMany({}),
+    AuditLog.collection.deleteMany({})
   ]);
 
   jest.clearAllMocks();
   processRefund.mockResolvedValue(undefined);
 });
+
+
 
 async function createTestScenario() {
   const [customer, artisan, admin] = await User.create([
@@ -220,10 +226,16 @@ describe('Admin dispute resolution and refund integration', () => {
 
       expect(next).not.toHaveBeenCalled();
 
-      const updatedJob = await Job.findById(scenario.job._id);
+      const auditLog = await AuditLog.findOne({
+        adminId: scenario.admin._id,
+        targetId: scenario.job._id,
+        action: 'dispute_resolved'
+      });
 
-      expect(updatedJob.dispute.status).toBe('resolved');
-      expect(updatedJob.status).toBe('cancelled');
+      expect(auditLog).not.toBeNull();
+      expect(auditLog.targetType).toBe('dispute');
+      expect(auditLog.details.resolution).toBe('customer_favor');
+      expect(auditLog.details.refundAmount).toBe(5000);
 
       const refund = await Transaction.findOne({
         jobId: scenario.job._id,
@@ -277,5 +289,65 @@ describe('Admin dispute resolution and refund integration', () => {
         })
       })
     );
+  });
+  test('increments Favorite hireCount when admin resolves dispute in artisan favor', async () => {
+    const scenario = await createTestScenario();
+
+    const req = createRequest(scenario, 'artisan_favor');
+    const res = createResponse();
+    const next = jest.fn();
+
+    require('../services/escrowService').releaseEscrow.mockResolvedValue({
+      job: {
+        paymentStatus: 'released',
+        releasedAt: new Date()
+      }
+    });
+
+    await adminController.resolveDispute(req, res, next);
+
+    expect(next).not.toHaveBeenCalled();
+
+    const updatedJob = await Job.findById(scenario.job._id);
+    expect(updatedJob.status).toBe('completed');
+
+    const favorite = await Favorite.findOne({
+      customerId: scenario.customer._id,
+      artisanId: scenario.artisan._id
+    });
+
+    expect(favorite).not.toBeNull();
+    expect(favorite.hiredBefore).toBe(true);
+    expect(favorite.hireCount).toBe(1);
+
+        // A second resolution attempt must not increment hireCount again.
+    const secondReq = createRequest(scenario, 'artisan_favor');
+    const secondRes = createResponse();
+    const secondNext = jest.fn();
+
+    await adminController.resolveDispute(
+      secondReq,
+      secondRes,
+      secondNext
+    );
+
+    expect(secondNext).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 'INVALID_STATUS'
+      })
+    );
+
+    expect(secondRes.json).not.toHaveBeenCalled();
+
+    const favoriteAfterRepeat = await Favorite.findOne({
+      customerId: scenario.customer._id,
+      artisanId: scenario.artisan._id
+    });
+
+    expect(favoriteAfterRepeat.hireCount).toBe(1);
+
+    expect(
+      require('../services/escrowService').releaseEscrow
+    ).toHaveBeenCalledTimes(1);
   });
 });

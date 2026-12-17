@@ -307,7 +307,7 @@ exports.register = [
           refreshToken,
           unreadMessageCount: 0,
           unreadNotifications: unreadNotifications,
-          dashboardRoute: role === 'artisan' ? '/artisan/dashboard' : '/customer/dashboard'
+          dashboardRoute: user.role === 'admin' ? '/admin/dashboard' : user.role === 'artisan' ? '/artisan/dashboard' : '/customer/dashboard'
         }
       });
     } catch (error) {
@@ -417,7 +417,7 @@ exports.login = async (req, res, next) => {
         accessToken,
         refreshToken,
         unreadMessageCount: unreadCount,
-        dashboardRoute: user.role === 'artisan' ? '/artisan/dashboard' : '/customer/dashboard'
+        dashboardRoute: user.role === 'admin' ? '/admin/dashboard' : user.role === 'artisan' ? '/artisan/dashboard' : '/customer/dashboard'
       }
     });
   } catch (error) {

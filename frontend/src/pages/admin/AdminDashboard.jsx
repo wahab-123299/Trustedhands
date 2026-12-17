@@ -12,7 +12,9 @@ import {
   MessageSquare,
   UserCircle,
   FileText,
-  Newspaper
+  Newspaper,
+  ClipboardList,
+  ArrowLeftRight,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -26,6 +28,8 @@ const AdminDashboard = () => {
   const menuItems = [
     { path: '/admin/dashboard', label: 'Dashboard', icon: BarChart3 },
     { path: '/admin/users', label: 'Users', icon: Users },
+    { path: '/admin/audit-logs', label: 'Audit Logs', icon: ClipboardList },
+    { path: '/admin/transfers', label: 'Transfers', icon: ArrowLeftRight },
     { path: '/admin/verifications', label: 'Verifications', icon: ShieldCheck },
     { path: '/admin/artisans', label: 'Artisans', icon: Briefcase },
     { path: '/admin/stats', label: 'Statistics', icon: BarChart3 },

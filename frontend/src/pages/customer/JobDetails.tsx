@@ -90,18 +90,40 @@ const JobDetails: React.FC = () => {
 
   const handleConfirmCompletion = async () => {
     if (!job) return;
-    
+
     try {
       setIsProcessing(true);
       await jobApi.confirmCompletion(job._id);
-      toast.success('Job marked as complete!');
+      toast.success('Job completion confirmed!');
       fetchJobDetails();
     } catch (error: any) {
-      toast.error(error.response?.data?.error?.message || 'Failed to confirm completion');
+      toast.error(
+        error.response?.data?.error?.message ||
+        'Failed to confirm job completion'
+      );
     } finally {
       setIsProcessing(false);
     }
   };
+
+  const handleReleasePayment = async () => {
+  if (!job) return;
+
+  try {
+    setIsProcessing(true);
+    await paymentApi.releasePayment(job._id);
+    toast.success('Payment released to artisan!');
+    fetchJobDetails();
+  } catch (error: any) {
+    toast.error(
+      error.response?.data?.error?.message ||
+      'Failed to release payment'
+    );
+  } finally {
+    setIsProcessing(false);
+  }
+};
+
 
   const handleCancel = async () => {
     if (!job) return;
@@ -312,7 +334,10 @@ const JobDetails: React.FC = () => {
                 </div>
               )}
 
-              {isCustomer && job.status === 'completed' && job.paymentStatus === 'paid' && (
+              {isCustomer &&
+                job.status === 'in_progress' &&
+                job.paymentStatus === 'paid' &&
+                !job.customerConfirmed && (
                 <Button 
                   className="w-full bg-green-600 hover:bg-green-700"
                   onClick={handleConfirmCompletion}
@@ -326,7 +351,7 @@ const JobDetails: React.FC = () => {
               {/* Artisan view: Show completion info */}
               {isArtisan && job.status === 'completed' && job.paymentStatus === 'paid' && (
                 <div className="w-full bg-green-50 text-green-700 px-4 py-3 rounded-lg text-sm text-center">
-                  Payment received. Waiting for customer confirmation.
+                  Job completion confirmed. Payment is awaiting release.
                 </div>
               )}
 
