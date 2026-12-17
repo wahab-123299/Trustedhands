@@ -10,9 +10,20 @@ router.use(authenticate);
 // Get current status
 router.get('/status', verificationController.getVerificationStatus);
 
-//Customer and Artisan identity verification endpoints
-router.post('/identity', authorize('customer'), verificationController.verifyCustomerIdentity);
-router.post('/identity', authorize('artisan'), verificationController.verifyArtisanIdentity);
+// Customer identity verification
+router.post(
+  '/identity',
+  authorize('customer'),
+  verificationController.verifyCustomerIdentity
+);
+
+// Artisan identity document submission
+router.post(
+  '/artisan',
+  authorize('artisan'),
+  require('../middleware/uploadMiddleware').uploadIdentityDocument('idDocument'),
+  verificationController.verifyArtisanIdentity
+);
 
 
 // Tier verification endpoints

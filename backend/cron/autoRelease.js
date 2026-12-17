@@ -31,5 +31,5 @@ cron.schedule('0 * * * *', async () => {
     }
     
     await job.save();
-  }
+  });
 });

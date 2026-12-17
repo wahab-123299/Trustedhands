@@ -28,6 +28,7 @@ export default function ArtisanVerificationPage() {
     nin: '',
     bvn: '',
     idType: 'drivers_license',
+    idNumber: '',
     idDocument: null,
     idDocumentPreview: null,
     videoSelfie: null,
@@ -61,30 +62,37 @@ export default function ArtisanVerificationPage() {
     return null;
   }
 
-  const handleSkip = () => {
-    if (jobId) {
-      // Save intent to apply, remind later
-      toast.info('You can complete verification later from your profile');
-      navigate(`/artisan/jobs?highlight=${jobId}`);
-    } else {
-      navigate(returnUrl);
+    const handleFileChange = (e, field) => {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      if (field === 'idDocument') {
+        if (!['image/jpeg', 'image/png'].includes(file.type)) {
+          toast.error('Please upload a JPEG or PNG image.');
+          e.target.value = '';
+          return;
+        }
+
+        if (file.size > 5 * 1024 * 1024) {
+          toast.error('Identity document must not exceed 5 MB.');
+          e.target.value = '';
+        return;
+      }
     }
+
+    const reader = new FileReader();
+
+    reader.onloadend = () => {
+      setFormData(prev => ({
+        ...prev,
+        [field]: file,
+        [`${field}Preview`]: reader.result
+      }));
+    };
+
+    reader.readAsDataURL(file);
   };
 
-  const handleFileChange = (e, field) => {
-    const file = e.target.files[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setFormData(prev => ({
-          ...prev,
-          [field]: file,
-          [`${field}Preview`]: reader.result
-        }));
-      };
-      reader.readAsDataURL(file);
-    }
-  };
 
   const handleMultipleFiles = (e) => {
     const files = Array.from(e.target.files);
@@ -169,74 +177,62 @@ export default function ArtisanVerificationPage() {
   // FIXED: Use centralized api instead of raw fetch('/api/artisan/verify')
   // Backend route is /api/verification/artisan
   // ==========================================
-  const handleVerificationSubmit = async () => {
-    setIsProcessing(true);
-    setCurrentStep(5);
+const handleVerificationSubmit = async () => {
+  setIsProcessing(true);
+  setCurrentStep(5);
 
-    try {
-      const payload = {
-        userId: user._id || user.id,  // FIXED: Use _id (matches User type), fallback to id
-        tier: targetTier,
-        personal: {
-          nin: formData.nin,
-          bvn: formData.bvn,
-          idType: formData.idType,
-        },
-        business: businessType === 'registered' ? {
-          hasCAC: true,
-          cacNumber: formData.cacNumber,
-          businessName: formData.businessName,
-          businessAddress: formData.businessAddress,
-        } : {
-          hasCAC: false,
-          shopGPS: formData.shopGPS,
-          businessAddress: formData.businessAddress,
-        },
-        skills: {
-          primarySkill: formData.primarySkill,
-          yearsExperience: parseInt(formData.yearsExperience),
-          portfolioCount: formData.portfolioPhotos.length,
-        },
-      };
+  try {
+    const payload = new FormData();
+    payload.append('idType', formData.idType);
+    payload.append('idNumber', formData.idNumber.trim());
+    payload.append('idDocument', formData.idDocument);
 
-      const response = await api.post('/verification/artisan', payload);
-      const result = response.data;
+    const response = await api.post('/verification/artisan', payload, {
+      headers: {
+        'Content-Type': 'multipart/form-data',
+      },
+    });
+    const result = response.data;
 
-      if (result.success && result.data?.verified) {
-        setVerificationResult({
-          success: true,
-          reference: result.data.reference,
-          tier: targetTier,
-        });
+    if (result.success && result.status === 'pending') {
+      setVerificationResult({
+        success: true,
+        status: 'pending',
+        message: result.message,
+      });
 
-        await updateUser({ 
-          verificationTier: targetTier,
-          verifiedAt: new Date().toISOString(),
-          verificationReference: result.data.reference,
-          businessType,
-          ...(businessType === 'registered' && { cacNumber: formData.cacNumber }),
-        });
-
-        setCurrentStep(6);
-        toast.success(`Welcome to ${targetConfig.name} tier!`);
-      } else {
-        throw new Error(result.message || result.data?.message || 'Verification failed');
-      }
-    } catch (error) {
-      const message = error.response?.data?.error?.message || error.message || 'Verification failed. Please try again.';
-      toast.error(message);
-      setCurrentStep(4);
-    } finally {
-      setIsProcessing(false);
+      setCurrentStep(6);
+      toast.success('Your identity document has been submitted for review.');
+    } else {
+      throw new Error(
+        result.message || 'Your identity document could not be submitted.'
+      );
     }
-  };
+  } catch (error) {
+    const message =
+      error.response?.data?.message ||
+      error.response?.data?.error?.message ||
+      error.message ||
+      'Verification submission failed. Please try again.';
+
+    toast.error(message);
+    setCurrentStep(4);
+  } finally {
+    setIsProcessing(false);
+  }
+};
 
   const canProceed = () => {
     switch (ARTISAN_STEPS[currentStep]) {
       case 'intro':
         return true;
       case 'personal-id':
-        return validateNIN(formData.nin) && validateBVN(formData.bvn) && formData.idDocument && formData.videoSelfie;
+        return (
+          ['nin', 'drivers_license', 'voters_card', 'passport'].includes(formData.idType) &&
+          formData.idNumber.trim().length >= 4 &&
+          formData.idNumber.trim().length <= 50 &&
+          formData.idDocument
+        );
       case 'business-verify':
         if (businessType === 'registered') {
           return validateCAC(formData.cacNumber) && formData.cacDocument && formData.businessName && formData.businessAddress;
@@ -335,7 +331,7 @@ export default function ArtisanVerificationPage() {
             )}
 
             <p className="text-xs text-center text-gray-400">
-              Your data is secure. Government IDs verified via API; no raw data stored.
+              Your identity document is securely submitted for review by our verification team.
             </p>
           </div>
         );
@@ -351,32 +347,21 @@ export default function ArtisanVerificationPage() {
             </div>
 
             <div className="space-y-4">
-              <div>
-                <label className="block text-sm font-medium mb-1">National Identity Number (NIN) *</label>
-                <input
-                  type="text"
-                  value={formData.nin}
-                  onChange={(e) => setFormData({...formData, nin: e.target.value.replace(/\D/g, '').slice(0, 11)})}
-                  className="w-full p-3 border rounded-lg"
-                  placeholder="11-digit NIN"
-                  maxLength={11}
-                />
-              </div>
 
               <div>
-                <label className="block text-sm font-medium mb-1">Bank Verification Number (BVN) *</label>
+                <label className="block text-sm font-medium mb-1">
+                  Identity Document Number *
+                </label>
                 <input
                   type="text"
-                  value={formData.bvn}
-                  onChange={(e) => setFormData({...formData, bvn: e.target.value.replace(/\D/g, '').slice(0, 11)})}
+                  value={formData.idNumber}
+                  onChange={(e) =>
+                    setFormData({ ...formData, idNumber: e.target.value.trimStart() })
+                  }
                   className="w-full p-3 border rounded-lg"
-                  placeholder="11-digit BVN"
-                  maxLength={11}
+                  placeholder="Enter the number on your selected ID"
+                  maxLength={50}
                 />
-                <p className="text-xs text-gray-500 mt-1 flex items-center gap-1">
-                  <Shield className="w-3 h-3" />
-                  Verified via VerifyMe. Raw data not stored.
-                </p>
               </div>
 
               <div>
@@ -389,7 +374,7 @@ export default function ArtisanVerificationPage() {
                   <option value="drivers_license">Driver's License</option>
                   <option value="passport">International Passport</option>
                   <option value="voters_card">Voter's Card</option>
-                  <option value="national_id">National ID Card</option>
+                  <option value="nin">National Identity Number (NIN)</option>
                 </select>
               </div>
 
@@ -403,7 +388,7 @@ export default function ArtisanVerificationPage() {
                   )}
                   <input
                     type="file"
-                    accept="image/*"
+                    accept="image/jpeg,image/png"
                     onChange={(e) => handleFileChange(e, 'idDocument')}
                     className="hidden"
                     id="id-upload"
@@ -413,39 +398,9 @@ export default function ArtisanVerificationPage() {
                   </label>
                 </div>
               </div>
-
-              {/* Video */}
-              <div>
-                <label className="block text-sm font-medium mb-1">Video Verification *</label>
-                <div className="relative bg-black rounded-lg overflow-hidden aspect-video">
-                  <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover" />
-                  {!formData.isRecording && !formData.videoSelfie && (
-                    <div className="absolute inset-0 flex items-center justify-center">
-                      <button
-                        onClick={startVideoRecording}
-                        className="bg-red-600 text-white px-4 py-2 rounded-full flex items-center gap-2"
-                      >
-                        <Camera className="w-4 h-4" /> Record
-                      </button>
-                    </div>
-                  )}
-                  {formData.isRecording && (
-                    <div className="absolute top-2 left-2 bg-red-600 text-white px-3 py-1 rounded-full text-xs">
-                      Recording...
-                    </div>
-                  )}
-                  {formData.videoSelfie && (
-                    <div className="absolute inset-0 flex items-center justify-center bg-black/50">
-                      <CheckCircle className="w-12 h-12 text-green-400" />
-                    </div>
-                  )}
-                </div>
-                <p className="text-xs text-gray-500 mt-1">Say: "My name is [name], artisan on TrustedHand"</p>
-              </div>
             </div>
           </div>
         );
-
       case 'business-verify':
         return (
           <div className="space-y-6">
@@ -681,8 +636,8 @@ export default function ArtisanVerificationPage() {
 
               <div className="flex justify-between py-2 border-b">
                 <span className="text-gray-600">Identity</span>
-                <span className="text-green-600 flex items-center gap-1">
-                  <CheckCircle className="w-4 h-4" /> Verified
+                <span className="text-yellow-600 flex items-center gap-1">
+                  <AlertCircle className="w-4 h-4" /> Pending Review
                 </span>
               </div>
 
@@ -708,37 +663,35 @@ export default function ArtisanVerificationPage() {
               <AlertCircle className="w-5 h-5 text-yellow-600 flex-shrink-0" />
               <div className="text-sm text-yellow-800">
                 <p className="font-medium mb-1">Verification Commitment</p>
-                <p>All information verified through government databases. False information results in permanent ban.</p>
+                <p>
+  Submitted information and documents may be reviewed by TrustedHand administrators. Providing false or misleading information may result in rejection or account restrictions.
+</p>
               </div>
             </div>
-          </div>
-        );
-
-      case 'processing':
-        return (
-          <div className="text-center py-12">
-            <Loader2 className="w-16 h-16 text-emerald-600 mx-auto mb-4 animate-spin" />
-            <h2 className="text-xl font-bold mb-2">Verifying Your Information</h2>
-            <p className="text-gray-600">Checking NIMC, CAC, and documents...</p>
-            <p className="text-sm text-gray-500 mt-2">This may take 2-5 minutes</p>
           </div>
         );
 
       case 'success':
         return (
           <div className="text-center py-12">
-            <CheckCircle className="w-16 h-16 text-green-600 mx-auto mb-4" />
-            <h2 className="text-2xl font-bold mb-2">You're Verified!</h2>
-            <p className="text-gray-600 mb-2">Welcome to {targetConfig.name} tier</p>
+            <CheckCircle className="w-16 h-16 text-emerald-600 mx-auto mb-4" />
 
-            <div className="bg-emerald-50 p-4 rounded-lg max-w-sm mx-auto mb-6 text-left">
-              <h4 className="font-medium mb-2">What's next:</h4>
-              <ul className="text-sm space-y-1">
-                <li>• Access higher-paying jobs</li>
-                <li>• "Verified" badge on profile</li>
-                <li>• Priority in search results</li>
-                <li>• Faster payment releases</li>
-              </ul>
+            <h2 className="text-2xl font-bold mb-2">
+              Verification Submitted
+            </h2>
+
+            <p className="text-gray-600 mb-4">
+              Your identity document has been submitted successfully and is awaiting admin review.
+            </p>
+
+            <div className="bg-yellow-50 border border-yellow-200 p-4 rounded-lg max-w-sm mx-auto mb-6 text-left">
+              <h4 className="font-medium text-yellow-800 mb-2">
+                Pending Review
+              </h4>
+
+              <p className="text-sm text-yellow-700">
+                Your verification tier will only change after an administrator reviews and approves your document.
+              </p>
             </div>
 
             <button
@@ -749,7 +702,6 @@ export default function ArtisanVerificationPage() {
             </button>
           </div>
         );
-
       default:
         return null;
     }

@@ -16,7 +16,7 @@ router.get('/', authenticate, async (req, res) => {
   } catch (error) {
     console.error('Get notifications error:', error);
     res.status(500).json({ success: false, error: error.message });
-  }
+  });
 });
 
 // Get unread notifications
@@ -27,7 +27,7 @@ router.get('/unread', authenticate, async (req, res) => {
   } catch (error) {
     console.error('Get unread notifications error:', error);
     res.status(500).json({ success: false, error: error.message });
-  }
+  });
 });
 
 // Get unread count
@@ -38,7 +38,7 @@ router.get('/unread/count', authenticate, async (req, res) => {
   } catch (error) {
     console.error('Get unread count error:', error);
     res.status(500).json({ success: false, error: error.message });
-  }
+  });
 });
 
 // Mark notification as read
@@ -58,7 +58,7 @@ router.put('/:id/read', authenticate, async (req, res) => {
   } catch (error) {
     console.error('Mark as read error:', error);
     res.status(500).json({ success: false, error: error.message });
-  }
+  });
 });
 
 // Mark all as read
@@ -69,7 +69,7 @@ router.put('/read-all', authenticate, async (req, res) => {
   } catch (error) {
     console.error('Mark all as read error:', error);
     res.status(500).json({ success: false, error: error.message });
-  }
+  });
 });
 
 module.exports = router;

@@ -4,6 +4,7 @@ const NotificationService = require('../services/notificationService');
 const Application = require('../models/Application');
 const { validationResult } = require('express-validator');
 const mongoose = require('mongoose');
+const Favorite = require('../models/Favorite');
 
 // ==========================================
 // GET ALL JOBS (Public - with filters)
@@ -516,15 +517,17 @@ exports.acceptApplication = async (req, res) => {
     const application = await Application.findById(applicationId)
       .populate('jobId');
 
-    if (!application) {
+    if (!application || !application.jobId) {
       return res.status(404).json({
         success: false,
         error: {
           code: 'NOT_FOUND',
-          message: 'Application not found'
+          message: 'Application or associated job not found'
         }
       });
     }
+
+    const jobId = application.jobId._id;
 
     if (application.jobId.customerId.toString() !== req.user._id.toString()) {
       return res.status(403).json({
@@ -536,30 +539,97 @@ exports.acceptApplication = async (req, res) => {
       });
     }
 
-    application.status = 'accepted';
-    await application.save();
+    if (application.status !== 'pending') {
+      return res.status(400).json({
+        success: false,
+        error: {
+          code: 'APPLICATION_NOT_PENDING',
+          message: 'This application is no longer pending'
+        }
+      });
+    }
 
-    const job = await Job.findByIdAndUpdate(
-      application.jobId._id,
-      {
-        status: 'assigned',
-        artisanId: application.artisanId
-      },
-      { new: true }
-    );
 
-    await Application.updateMany(
-      {
-        jobId: application.jobId._id,
-        _id: { $ne: applicationId }
-      },
-      { status: 'rejected' }
-    );
+    // Atomically assign the job and update all related applications.
+    let job;
+    let acceptedApplication;
+    let acceptanceConflict = false;
 
-    // Notify artisan that application was accepted
+    const session = await mongoose.startSession();
+
+    try {
+      await session.withTransaction(async () => {
+        acceptanceConflict = false;
+
+        job = await Job.findOneAndUpdate(
+          {
+            _id: jobId,
+            customerId: req.user._id,
+            status: 'pending'
+          },
+          {
+            $set: {
+              status: 'accepted',
+              artisanId: application.artisanId
+            }
+          },
+          {
+            new: true,
+            runValidators: true,
+            session
+          }
+        );
+
+        if (!job) {
+          acceptanceConflict = true;
+          return;
+        }
+
+        acceptedApplication = await Application.findOneAndUpdate(
+          {
+            _id: application._id,
+            jobId,
+            status: 'pending'
+          },
+          { $set: { status: 'accepted' } },
+          { new: true, runValidators: true, session }
+        );
+
+        if (!acceptedApplication) {
+          throw new Error('Application acceptance failed');
+        }
+
+        await Application.updateMany(
+          {
+            jobId,
+            _id: { $ne: application._id },
+            status: 'pending'
+          },
+          { $set: { status: 'rejected' } },
+          { session }
+        );
+      });
+    } finally {
+      await session.endSession();
+    }
+
+    if (acceptanceConflict) {
+      return res.status(409).json({
+        success: false,
+        error: {
+          code: 'JOB_NOT_AVAILABLE',
+          message: 'This job has already been assigned or is no longer available'
+        }
+      });
+    }
+
+    Object.assign(application, acceptedApplication.toObject());
+
+    // Notify artisan that application was accepted.
     try {
       const artisan = await User.findById(application.artisanId);
       const customer = await User.findById(req.user._id);
+
       if (artisan && artisan.email) {
         await NotificationService.send({
           user: artisan,
@@ -573,15 +643,20 @@ exports.acceptApplication = async (req, res) => {
         });
       }
     } catch (notifyError) {
-      console.error('[acceptApplication] Failed to notify artisan:', notifyError);
+      console.error(
+        '[acceptApplication] Failed to notify artisan:',
+        notifyError
+      );
     }
 
-    // Book artisan's availability slot
+    // Book artisan's availability slot.
     try {
       const { bookSlot } = require('../controllers/availabilityController');
       const scheduledDate = job.scheduledDate;
+
       if (scheduledDate) {
         const dateStr = scheduledDate.toISOString().split('T')[0];
+
         await bookSlot(
           application.artisanId,
           dateStr,
@@ -591,17 +666,22 @@ exports.acceptApplication = async (req, res) => {
         );
       }
     } catch (e) {
-      console.error('[acceptApplication] Slot booking failed:', e.message);
+      console.error(
+        '[acceptApplication] Slot booking failed:',
+        e.message
+      );
     }
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       message: 'Application accepted successfully',
       data: { job, application }
     });
+
   } catch (error) {
     console.error('Accept application error:', error);
-    res.status(500).json({
+
+    return res.status(500).json({
       success: false,
       error: {
         code: 'SERVER_ERROR',
@@ -610,7 +690,6 @@ exports.acceptApplication = async (req, res) => {
     });
   }
 };
-
 // ==========================================
 // GET JOB APPLICATIONS (Customer only)
 // ==========================================
@@ -665,65 +744,25 @@ exports.getJobApplications = async (req, res) => {
 // ==========================================
 exports.updateJobStatus = async (req, res) => {
   try {
-    const { id } = req.params;
-    const { status } = req.body;
-
-    const validStatuses = ['pending', 'assigned', 'in-progress', 'completed', 'cancelled'];
-    if (!validStatuses.includes(status)) {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'INVALID_STATUS',
-          message: 'Invalid status value'
-        }
-      });
-    }
-
-    const job = await Job.findById(id);
-
-    if (!job) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          code: 'NOT_FOUND',
-          message: 'Job not found'
-        }
-      });
-    }
-
-    const isCustomer = job.customerId.toString() === req.user._id.toString();
-    const isArtisan = job.artisanId?.toString() === req.user._id.toString();
-
-    if (!isCustomer && !isArtisan) {
-      return res.status(403).json({
-        success: false,
-        error: {
-          code: 'FORBIDDEN',
-          message: 'You are not authorized to update this job'
-        }
-      });
-    }
-
-    job.status = status;
-    await job.save();
-
-    res.status(200).json({
-      success: true,
-      message: 'Job status updated successfully',
-      data: { job }
+    return res.status(400).json({
+      success: false,
+      error: {
+        code: 'DIRECT_STATUS_UPDATE_DISABLED',
+        message: 'Direct job status updates are disabled. Use the appropriate job action to change status.'
+      }
     });
   } catch (error) {
     console.error('Update job status error:', error);
-    res.status(500).json({
+
+    return res.status(500).json({
       success: false,
       error: {
         code: 'SERVER_ERROR',
-        message: 'Failed to update job status'
+        message: 'Failed to process job status update'
       }
     });
   }
 };
-
 // ==========================================
 // REJECT APPLICATION (Customer only)
 // ==========================================
@@ -792,73 +831,18 @@ exports.rejectApplication = async (req, res) => {
   }
 };
 
+
 // ==========================================
-// ACCEPT JOB (Artisan accepts assigned job)
+// LEGACY ACCEPT JOB ENDPOINT (DISABLED)
 // ==========================================
 exports.acceptJob = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const job = await Job.findById(id);
-
-    if (!job) {
-      return res.status(404).json({
-        success: false,
-        error: {
-          code: 'NOT_FOUND',
-          message: 'Job not found'
-        }
-      });
+  return res.status(410).json({
+    success: false,
+    error: {
+      code: 'LEGACY_ENDPOINT_DISABLED',
+      message: 'This endpoint is no longer supported. Use the application acceptance and job start workflow.'
     }
-
-    if (job.artisanId?.toString() !== req.user._id.toString()) {
-      return res.status(403).json({
-        success: false,
-        error: {
-          code: 'FORBIDDEN',
-          message: 'You are not assigned to this job'
-        }
-      });
-    }
-
-    job.status = 'in-progress';
-    job.startedAt = new Date();
-    await job.save();
-
-    // Notify customer that job was accepted/started
-    try {
-      const customer = await User.findById(job.customerId);
-      const artisan = await User.findById(req.user._id);
-      if (customer && customer.email) {
-        await NotificationService.send({
-          user: customer,
-          type: 'job_started',
-          channels: ['in_app', 'email'],
-          data: {
-            artisanName: artisan?.fullName || 'Your artisan',
-            jobTitle: job.title,
-            jobId: job._id
-          }
-        });
-      }
-    } catch (notifyError) {
-      console.error('[acceptJob] Failed to notify customer:', notifyError);
-    }
-
-    res.status(200).json({
-      success: true,
-      message: 'Job accepted and started',
-      data: { job }
-    });
-  } catch (error) {
-    console.error('Accept job error:', error);
-    res.status(500).json({
-      success: false,
-      error: {
-        code: 'SERVER_ERROR',
-        message: 'Failed to accept job'
-      }
-    });
-  }
+  });
 };
 
 // ==========================================
@@ -889,15 +873,15 @@ exports.startJob = async (req, res) => {
       });
     }
 
-    if (job.status !== 'assigned') {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'INVALID_STATUS',
-          message: 'Job must be assigned before starting'
-        }
-      });
+    if (!job.canBeStarted()) {
+  return res.status(400).json({
+    success: false,
+    error: {
+      code: 'INVALID_STATUS',
+      message: 'Job must be accepted and payment must be funded before starting'
     }
+  });
+}
 
     job.status = 'in_progress';
     job.startedAt = new Date();
@@ -946,7 +930,7 @@ exports.startJob = async (req, res) => {
 exports.completeJob = async (req, res) => {
   try {
     const { id } = req.params;
-    const job = await Job.findById(id);
+    let job = await Job.findById(id);
 
     if (!job) {
       return res.status(404).json({
@@ -969,7 +953,16 @@ exports.completeJob = async (req, res) => {
     }
 
     const isCustomer = job.customerId.toString() === req.user._id.toString();
+
     const isArtisan = job.artisanId?.toString() === req.user._id.toString();
+
+    const confirmationField = isCustomer
+      ? 'customerConfirmed'
+      : 'artisanConfirmed';
+
+    const confirmationAtField = isCustomer
+      ? 'customerConfirmedAt'
+      : 'artisanConfirmedAt';
 
     if (!isCustomer && !isArtisan) {
       return res.status(403).json({
@@ -981,33 +974,87 @@ exports.completeJob = async (req, res) => {
       });
     }
 
-    if (isCustomer) {
-      await job.confirmByCustomer();
-    } else {
-      await job.confirmByArtisan();
+    // Complete the job and update Favorite in one transaction.
+    let didCompleteJob = false;
+    let confirmationConflict = false;
+
+    const session = await mongoose.startSession();
+
+    try {
+      await session.withTransaction(async () => {
+        didCompleteJob = false;
+        confirmationConflict = false;
+
+        const currentJob = await Job.findById(id).session(session);
+
+        if (
+          !currentJob ||
+          currentJob.status !== 'in_progress' ||
+          currentJob[confirmationField] === true ||
+          (isCustomer &&
+            currentJob.customerId.toString() !== req.user._id.toString()) ||
+          (isArtisan &&
+            currentJob.artisanId?.toString() !== req.user._id.toString())
+        ) {
+          confirmationConflict = true;
+          return;
+        }
+
+        currentJob[confirmationField] = true;
+        currentJob[confirmationAtField] = new Date();
+
+        if (
+          currentJob.customerConfirmed &&
+          currentJob.artisanConfirmed
+        ) {
+          currentJob.status = 'completed';
+          currentJob.completedAt = new Date();
+
+          await Favorite.findOneAndUpdate(
+            {
+              customerId: currentJob.customerId,
+              artisanId: currentJob.artisanId
+            },
+            {
+              $set: {
+                hiredBefore: true,
+                lastInteractedAt: new Date()
+              },
+              $inc: {
+                hireCount: 1
+              }
+            },
+            {
+              upsert: true,
+              runValidators: true,
+              session
+            }
+          );
+
+          didCompleteJob = true;
+        }
+
+        await currentJob.save({ session });
+        job = currentJob;
+      });
+
+    } finally {
+      await session.endSession();
     }
 
-    // Update hiredBefore in favorites
-    try {
-      const Favorite = require('../models/Favorite');
-      await Favorite.findOneAndUpdate(
-        { customerId: job.customerId, artisanId: job.artisanId },
-        {
-          $set: {
-            hiredBefore: true,
-            lastInteractedAt: new Date()
-          },
-          $inc: { hireCount: 1 }
-        },
-        { upsert: true }
-      );
-    } catch (e) {
-      console.error('[completeJob] Favorite update failed:', e.message);
+    if (confirmationConflict) {
+      return res.status(409).json({
+        success: false,
+        error: {
+          code: 'CONFIRMATION_CONFLICT',
+          message: 'This confirmation has already been submitted or the job is no longer in progress.'
+        }
+      });
     }
 
     // Notify both parties when job is completed
     try {
-      if (job.status === 'completed') {
+      if (didCompleteJob) {
         const customer = await User.findById(job.customerId);
         const artisan = await User.findById(job.artisanId);
 

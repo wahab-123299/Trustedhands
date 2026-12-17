@@ -8,11 +8,19 @@ const withdrawalSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['pending', 'processing', 'completed', 'failed', 'cancelled'],
+    enum: ['pending', 'processing', 'completed', 'failed', 'cancelled', 'reversed'],
     default: 'pending'
   },
   paystackTransferReference: String,
   paystackTransferId: String,
+  balanceDeducted: {
+    type: Boolean,
+    default: false
+  },
+  balanceReversed: {
+    type: Boolean,
+    default: false
+  },
   reason: String,
   failureCode: String,
   requestedAt: {
@@ -191,56 +199,128 @@ walletSchema.methods.holdInPending = async function(amount) {
 };
 
 walletSchema.methods.requestWithdrawal = async function(amount) {
-  const roundedAmount = Math.round(amount * 100) / 100;
-  
-  if (roundedAmount < 500) {
-    throw new Error('Minimum withdrawal amount is ₦500');
-  }
+  const roundedAmount = Math.round(Number(amount) * 100) / 100;
 
-  const available = this.balance - this.totalPendingWithdrawal;
-  if (roundedAmount > available) {
-    throw new Error(`Insufficient available balance. Available: ₦${available.toLocaleString()}, Requested: ₦${roundedAmount.toLocaleString()}`);
+  if (!Number.isFinite(roundedAmount) || roundedAmount < 500) {
+    throw new Error('Minimum withdrawal amount is ₦500');
   }
 
   if (!this.bankDetails?.accountNumber || !this.bankDetails?.bankCode) {
     throw new Error('Bank account details not configured. Please update your bank details first.');
   }
 
-  const withdrawal = {
-    amount: roundedAmount,
-    status: 'pending',
-    requestedAt: new Date()
-  };
+  const withdrawalId = new mongoose.Types.ObjectId();
+  const requestedAt = new Date();
 
-  this.withdrawalHistory.push(withdrawal);
-  this.totalPendingWithdrawal += roundedAmount;
-  
-  await this.save();
+  const updatedWallet = await this.constructor.findOneAndUpdate(
+    {
+      _id: this._id,
+        $expr: {
+          $gte: [
+            {
+              $subtract: [
+                { $ifNull: ['$balance', 0] },
+                { $ifNull: ['$totalPendingWithdrawal', 0] }
+              ]
+            },
+            roundedAmount
+          ]
+        }
+    },
+    {
+      $inc: {
+        totalPendingWithdrawal: roundedAmount
+      },
+      $push: {
+        withdrawalHistory: {
+          _id: withdrawalId,
+          amount: roundedAmount,
+          status: 'pending',
+          requestedAt
+        }
+      }
+    },
+    {
+      new: true,
+      runValidators: true
+    }
+  );
 
-  const createdWithdrawal = this.withdrawalHistory[this.withdrawalHistory.length - 1];
-  
+  if (!updatedWallet) {
+    throw new Error('Insufficient available balance or wallet could not be updated.');
+  }
+
+  const createdWithdrawal = updatedWallet.withdrawalHistory.id(withdrawalId);
+
+  if (!createdWithdrawal) {
+    throw new Error('Withdrawal reservation could not be confirmed.');
+  }
+
   return {
     withdrawal: createdWithdrawal,
-    withdrawalId: createdWithdrawal._id
+    withdrawalId: createdWithdrawal._id,
+    wallet: updatedWallet
   };
 };
 
 walletSchema.methods.processWithdrawal = async function(withdrawalId, paystackReference) {
+  if (!paystackReference) {
+    throw new Error('Paystack transfer reference is required');
+  }
+
   const withdrawal = this.withdrawalHistory.id(withdrawalId);
-  
+
   if (!withdrawal) {
     throw new Error('Withdrawal not found');
+  }
+
+  if (
+    withdrawal.status === 'processing' &&
+    withdrawal.paystackTransferReference === paystackReference
+  ) {
+    return this.constructor.findById(this._id);
   }
 
   if (withdrawal.status !== 'pending') {
     throw new Error(`Cannot process withdrawal with status: ${withdrawal.status}`);
   }
 
-  withdrawal.status = 'processing';
-  withdrawal.paystackTransferReference = paystackReference;
-  
-  return this.save();
+  const updatedWallet = await this.constructor.findOneAndUpdate(
+    {
+      _id: this._id,
+      withdrawalHistory: {
+        $elemMatch: {
+          _id: withdrawalId,
+          status: 'pending'
+        }
+      }
+    },
+    {
+      $set: {
+        'withdrawalHistory.$.status': 'processing',
+        'withdrawalHistory.$.paystackTransferReference': paystackReference
+      }
+    },
+    { new: true, runValidators: true }
+  );
+
+  if (updatedWallet) {
+    return updatedWallet;
+  }
+
+  const latestWallet = await this.constructor.findById(this._id);
+  const latestWithdrawal = latestWallet?.withdrawalHistory.id(withdrawalId);
+
+  if (
+    latestWithdrawal?.status === 'processing' &&
+    latestWithdrawal.paystackTransferReference === paystackReference
+  ) {
+    return latestWallet;
+  }
+
+  throw new Error('Withdrawal processing could not be confirmed');
 };
+
 
 walletSchema.methods.completeWithdrawal = async function(paystackReference, paystackTransferId) {
   const withdrawal = this.withdrawalHistory.find(
@@ -251,23 +331,72 @@ walletSchema.methods.completeWithdrawal = async function(paystackReference, pays
     throw new Error('Withdrawal not found with reference: ' + paystackReference);
   }
 
-  if (withdrawal.status === 'completed') {
-    return this;
+  // Prevent a second balance deduction.
+  if (withdrawal.status === 'completed' && withdrawal.balanceDeducted === true) {
+    return this.constructor.findById(this._id);
   }
 
   if (withdrawal.status !== 'processing') {
     throw new Error(`Cannot complete withdrawal with status: ${withdrawal.status}`);
   }
 
-  withdrawal.status = 'completed';
-  withdrawal.processedAt = new Date();
-  withdrawal.completedAt = new Date();
-  withdrawal.paystackTransferId = paystackTransferId;
+  const amount = Math.round(Number(withdrawal.amount) * 100) / 100;
 
-  this.totalWithdrawn += withdrawal.amount;
-  this.totalPendingWithdrawal -= withdrawal.amount;
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error('Invalid withdrawal amount');
+  }
 
-  return this.save();
+  const updatedWallet = await this.constructor.findOneAndUpdate(
+    {
+      _id: this._id,
+      balance: { $gte: amount },
+      totalPendingWithdrawal: { $gte: amount },
+      withdrawalHistory: {
+        $elemMatch: {
+          paystackTransferReference: paystackReference,
+          status: 'processing',
+          balanceDeducted: { $ne: true }
+        }
+      }
+    },
+    {
+      $set: {
+        'withdrawalHistory.$.status': 'completed',
+        'withdrawalHistory.$.balanceDeducted': true,
+        'withdrawalHistory.$.balanceReversed': false,
+        'withdrawalHistory.$.processedAt': new Date(),
+        'withdrawalHistory.$.completedAt': new Date(),
+        'withdrawalHistory.$.paystackTransferId': String(paystackTransferId || '')
+      },
+      $inc: {
+        balance: -amount,
+        totalWithdrawn: amount,
+        totalPendingWithdrawal: -amount
+      }
+    },
+    { new: true }
+  );
+
+  if (updatedWallet) {
+    return updatedWallet;
+  }
+
+  // Check whether another webhook already completed it.
+  const latestWallet = await this.constructor.findById(this._id);
+  const latestWithdrawal = latestWallet?.withdrawalHistory.find(
+    w => w.paystackTransferReference === paystackReference
+  );
+
+  if (
+    latestWithdrawal?.status === 'completed' &&
+    latestWithdrawal.balanceDeducted === true
+  ) {
+    return latestWallet;
+  }
+
+  throw new Error(
+    'Withdrawal completion could not be confirmed. Wallet balance or pending reservation may be insufficient.'
+  );
 };
 
 walletSchema.methods.failWithdrawal = async function(paystackReference, reason, failureCode) {
@@ -280,43 +409,210 @@ walletSchema.methods.failWithdrawal = async function(paystackReference, reason, 
   }
 
   if (withdrawal.status === 'failed') {
-    return this;
+    return this.constructor.findById(this._id);
   }
 
   if (!['pending', 'processing'].includes(withdrawal.status)) {
     throw new Error(`Cannot fail withdrawal with status: ${withdrawal.status}`);
   }
 
-  withdrawal.status = 'failed';
-  withdrawal.reason = reason;
-  withdrawal.failureCode = failureCode;
-  withdrawal.processedAt = new Date();
+  const amount = Math.round(Number(withdrawal.amount) * 100) / 100;
 
-  this.balance += withdrawal.amount;
-  this.totalPendingWithdrawal -= withdrawal.amount;
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error('Invalid withdrawal amount');
+  }
 
-  return this.save();
+  const updatedWallet = await this.constructor.findOneAndUpdate(
+    {
+      _id: this._id,
+      totalPendingWithdrawal: { $gte: amount },
+      withdrawalHistory: {
+        $elemMatch: {
+          paystackTransferReference: paystackReference,
+          status: { $in: ['pending', 'processing'] }
+        }
+      }
+    },
+    {
+      $set: {
+        'withdrawalHistory.$.status': 'failed',
+        'withdrawalHistory.$.reason': reason || 'Transfer failed',
+        'withdrawalHistory.$.failureCode': failureCode || 'transfer_failed',
+        'withdrawalHistory.$.processedAt': new Date()
+      },
+      $inc: {
+        totalPendingWithdrawal: -amount
+      }
+    },
+    { new: true }
+  );
+
+  if (updatedWallet) {
+    return updatedWallet;
+  }
+
+  const latestWallet = await this.constructor.findById(this._id);
+  const latestWithdrawal = latestWallet?.withdrawalHistory.find(
+    w => w.paystackTransferReference === paystackReference
+  );
+
+  if (latestWithdrawal?.status === 'failed') {
+    return latestWallet;
+  }
+
+  throw new Error('Withdrawal failure could not be confirmed');
+};
+
+walletSchema.methods.reverseWithdrawal = async function(paystackReference, reason) {
+  const withdrawal = this.withdrawalHistory.find(
+    w => w.paystackTransferReference === paystackReference
+  );
+
+  if (!withdrawal) {
+    throw new Error('Withdrawal not found with reference: ' + paystackReference);
+  }
+
+  if (withdrawal.status === 'reversed') {
+    return this.constructor.findById(this._id);
+  }
+
+  if (withdrawal.status !== 'completed') {
+    throw new Error(`Cannot reverse withdrawal with status: ${withdrawal.status}`);
+  }
+
+  const amount = Math.round(Number(withdrawal.amount) * 100) / 100;
+
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error('Invalid withdrawal amount');
+  }
+
+  let updatedWallet;
+
+  if (withdrawal.balanceDeducted === true) {
+    updatedWallet = await this.constructor.findOneAndUpdate(
+      {
+        _id: this._id,
+        totalWithdrawn: { $gte: amount },
+        withdrawalHistory: {
+          $elemMatch: {
+            paystackTransferReference: paystackReference,
+            status: 'completed',
+            balanceDeducted: true,
+            balanceReversed: { $ne: true }
+          }
+        }
+      },
+      {
+        $set: {
+          'withdrawalHistory.$.status': 'reversed',
+          'withdrawalHistory.$.balanceReversed': true,
+          'withdrawalHistory.$.reason': reason || 'Transfer reversed',
+          'withdrawalHistory.$.processedAt': new Date()
+        },
+        $inc: {
+          balance: amount,
+          totalWithdrawn: -amount
+        }
+      },
+      { new: true }
+    );
+  } else {
+    updatedWallet = await this.constructor.findOneAndUpdate(
+      {
+        _id: this._id,
+        withdrawalHistory: {
+          $elemMatch: {
+            paystackTransferReference: paystackReference,
+            status: 'completed',
+            balanceDeducted: { $ne: true }
+          }
+        }
+      },
+      {
+        $set: {
+          'withdrawalHistory.$.status': 'reversed',
+          'withdrawalHistory.$.reason': reason || 'Transfer reversed',
+          'withdrawalHistory.$.processedAt': new Date()
+        }
+      },
+      { new: true }
+    );
+  }
+
+  if (updatedWallet) {
+    return updatedWallet;
+  }
+
+  const latestWallet = await this.constructor.findById(this._id);
+  const latestWithdrawal = latestWallet?.withdrawalHistory.find(
+    w => w.paystackTransferReference === paystackReference
+  );
+
+  if (latestWithdrawal?.status === 'reversed') {
+    return latestWallet;
+  }
+
+  throw new Error('Withdrawal reversal could not be confirmed');
 };
 
 walletSchema.methods.cancelWithdrawal = async function(withdrawalId) {
   const withdrawal = this.withdrawalHistory.id(withdrawalId);
-  
+
   if (!withdrawal) {
     throw new Error('Withdrawal not found');
+  }
+
+  if (withdrawal.status === 'cancelled') {
+    return this.constructor.findById(this._id);
   }
 
   if (withdrawal.status !== 'pending') {
     throw new Error(`Cannot cancel withdrawal with status: ${withdrawal.status}`);
   }
 
-  withdrawal.status = 'cancelled';
-  withdrawal.processedAt = new Date();
+  const amount = Math.round(Number(withdrawal.amount) * 100) / 100;
 
-  this.balance += withdrawal.amount;
-  this.totalPendingWithdrawal -= withdrawal.amount;
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error('Invalid withdrawal amount');
+  }
 
-  return this.save();
+  const updatedWallet = await this.constructor.findOneAndUpdate(
+    {
+      _id: this._id,
+      totalPendingWithdrawal: { $gte: amount },
+      withdrawalHistory: {
+        $elemMatch: {
+          _id: withdrawalId,
+          status: 'pending'
+        }
+      }
+    },
+    {
+      $set: {
+        'withdrawalHistory.$.status': 'cancelled',
+        'withdrawalHistory.$.processedAt': new Date()
+      },
+      $inc: {
+        totalPendingWithdrawal: -amount
+      }
+    },
+    { new: true }
+  );
+
+  if (updatedWallet) {
+    return updatedWallet;
+  }
+
+  const latestWallet = await this.constructor.findById(this._id);
+  const latestWithdrawal = latestWallet?.withdrawalHistory.id(withdrawalId);
+
+  if (latestWithdrawal?.status === 'cancelled') {
+    return latestWallet;
+  }
+
+  throw new Error('Withdrawal cancellation could not be confirmed');
 };
+
 
 walletSchema.methods.updateBankDetails = async function(bankDetails) {
   if (bankDetails.accountNumber && !/^\d{10}$/.test(bankDetails.accountNumber)) {

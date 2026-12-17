@@ -1,5 +1,6 @@
 const Job = require('../models/Job');
 const mongoose = require('mongoose');
+const { releaseEscrow } = require('../services/escrowService');
 
 // ==========================================
 // FILE A DISPUTE (Customer or Artisan)
@@ -95,9 +96,12 @@ exports.fileDispute = async (req, res) => {
     // Update job with dispute
     job.dispute = dispute;
     job.status = 'disputed';
-    
+
+
+    // Save the newly filed dispute.
     await job.save({ session });
     await session.commitTransaction();
+
 
     // Notify other party (async, don't block response)
     notifyDisputeFiled(job, isCustomer ? 'artisan' : 'customer');
@@ -262,120 +266,6 @@ exports.getAllDisputes = async (req, res) => {
   }
 };
 
-// ==========================================
-// RESOLVE DISPUTE (Admin only)
-// ==========================================
-exports.resolveDispute = async (req, res) => {
-  const session = await mongoose.startSession();
-  session.startTransaction();
-
-  try {
-    const { disputeId } = req.params;
-    const { 
-      resolution,
-      refundAmount = 0,
-      refundTo,
-      notes 
-    } = req.body;
-    const adminId = req.user._id;
-
-    // Validation
-    if (!resolution || !['customer_favor', 'artisan_favor', 'compromise', 'dismissed'].includes(resolution)) {
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'VALIDATION_ERROR',
-          message: 'Valid resolution type is required'
-        }
-      });
-    }
-
-    // Find job with this dispute
-    const job = await Job.findOne({ 'dispute._id': disputeId }).session(session);
-
-    if (!job || !job.dispute) {
-      await session.abortTransaction();
-      return res.status(404).json({
-        success: false,
-        error: {
-          code: 'NOT_FOUND',
-          message: 'Dispute not found'
-        }
-      });
-    }
-
-    // Check if already resolved
-    if (job.dispute.status === 'resolved') {
-      await session.abortTransaction();
-      return res.status(400).json({
-        success: false,
-        error: {
-          code: 'ALREADY_RESOLVED',
-          message: 'This dispute has already been resolved'
-        }
-      });
-    }
-
-    // Update dispute
-    job.dispute.status = 'resolved';
-    job.dispute.resolution = {
-      type: resolution,
-      refundAmount: parseFloat(refundAmount) || 0,
-      refundTo: refundTo || null,
-      notes: notes || '',
-      resolvedBy: adminId,
-      resolvedAt: new Date()
-    };
-
-    // Update job status based on resolution
-    if (resolution === 'customer_favor') {
-      job.status = 'cancelled';
-      job.cancelledAt = new Date();
-      job.cancellationReason = 'Dispute resolved in customer favor';
-    } else if (resolution === 'artisan_favor') {
-      job.status = 'completed';
-    } else if (resolution === 'compromise') {
-      job.status = 'completed';
-    }
-
-    await job.save({ session });
-    await session.commitTransaction();
-
-    // Process refund if applicable (async)
-    if (refundAmount > 0 && refundTo) {
-      processRefund(job, refundAmount, refundTo);
-    }
-
-    // Notify parties
-    notifyDisputeResolved(job, resolution);
-
-    res.status(200).json({
-      success: true,
-      message: 'Dispute resolved successfully',
-      data: {
-        job: {
-          _id: job._id,
-          title: job.title,
-          status: job.status,
-          dispute: job.dispute
-        }
-      }
-    });
-
-  } catch (error) {
-    await session.abortTransaction();
-    console.error('Resolve dispute error:', error);
-    res.status(500).json({
-      success: false,
-      error: {
-        code: 'SERVER_ERROR',
-        message: 'Failed to resolve dispute'
-      }
-    });
-  } finally {
-    session.endSession();
-  }
-};
 
 // ==========================================
 // ADD EVIDENCE TO DISPUTE
@@ -471,16 +361,6 @@ exports.addEvidence = async (req, res) => {
 async function notifyDisputeFiled(job, notifyRole) {
   // TODO: Implement notification (email, push, socket)
   console.log(`[DISPUTE] Notifying ${notifyRole} about dispute on job ${job._id}`);
-}
-
-async function notifyDisputeResolved(job, resolution) {
-  // TODO: Implement notification
-  console.log(`[DISPUTE] Notifying parties about resolution: ${resolution} for job ${job._id}`);
-}
-
-async function processRefund(job, amount, recipient) {
-  // TODO: Integrate with payment provider (Paystack/Flutterwave)
-  console.log(`[REFUND] Processing ₦${amount} refund to ${recipient} for job ${job._id}`);
 }
 
 module.exports = exports;

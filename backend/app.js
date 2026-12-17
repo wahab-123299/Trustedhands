@@ -8,7 +8,6 @@ const xss = require('xss-clean');
 const hpp = require('hpp');
 const rateLimit = require('express-rate-limit');
 const compression = require('compression');
-const session = require('express-session');
 const passport = require('passport');
 const mongoose = require('mongoose');
 
@@ -18,28 +17,13 @@ const { errorHandler } = require('./middleware');
 
 const app = express();
 app.set('trust proxy', 1);
-require('./cron/autoRelease');
 
-// ============================================
-// SESSION
-// ============================================
-app.use(session({
-  secret: process.env.COOKIE_SECRET || 'default-secret-change-in-production',
-  resave: false,
-  saveUninitialized: false,
-  cookie: {
-    secure: process.env.NODE_ENV === 'production',
-    httpOnly: true,
-    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax', // FIXED: sameSite for cross-origin
-    maxAge: 24 * 60 * 60 * 1000
-  }
-}));
+
 
 // ============================================
 // PASSPORT
 // ============================================
 app.use(passport.initialize());
-app.use(passport.session());
 
 // ============================================
 // HELMET
@@ -147,14 +131,70 @@ app.use(cookieParser(process.env.COOKIE_SECRET || 'default-secret-change-in-prod
 // ============================================
 // DATA SANITIZATION
 // ============================================
-app.use(mongoSanitize({
+const mongoSanitizer = mongoSanitize({
   replaceWith: '_',
   onSanitize: ({ req, key }) => {
     console.warn(`Sanitized key: ${key} from IP: ${req.ip}`);
   }
-}));
-app.use(xss());
-app.use(hpp({ allowedParams: ['skills', 'status', 'category', 'sortBy'] }));
+});
+
+app.use((req, res, next) => {
+  const requestPath = req.originalUrl
+    .split('?')[0]
+    .replace(/\/+$/, '');
+
+  // Preserve Paystack's original signed request body.
+  if (requestPath === '/api/payments/webhook') {
+    return next();
+  }
+
+  return mongoSanitizer(req, res, next);
+});
+app.use((req, res, next) => {
+  const requestPath = req.originalUrl.split('?')[0].replace(/\/+$/, '');
+
+  const isPressWriteRequest =
+    ['POST', 'PUT'].includes(req.method) &&
+    (requestPath === '/api/press' || /^\/api\/press\/[^/]+$/.test(requestPath));
+
+  if (isPressWriteRequest && req.body) {
+    const hasContent = Object.prototype.hasOwnProperty.call(req.body, 'content');
+    const originalContent = req.body.content;
+
+    if (hasContent) {
+      delete req.body.content;
+    }
+
+    return xss()(req, res, () => {
+      if (hasContent) {
+        req.body.content = originalContent;
+      }
+
+      next();
+    });
+  }
+
+  if (requestPath === '/api/payments/webhook') {
+    return next();
+  }
+
+  return xss()(req, res, next);
+});
+const hppProtection = hpp({
+  allowedParams: ['skills', 'status', 'category', 'sortBy']
+});
+
+app.use((req, res, next) => {
+  const requestPath = req.originalUrl
+    .split('?')[0]
+    .replace(/\/+$/, '');
+
+  if (requestPath === '/api/payments/webhook') {
+    return next();
+  }
+
+  return hppProtection(req, res, next);
+});
 
 // ============================================
 // COMPRESSION & LOGGING
@@ -264,6 +304,7 @@ app.use('/api/milestones', require('./routes/milestoneRoutes'));
 app.use('/api/admin', require('./routes/adminRoutes'));
 app.use('/api/press', require('./routes/pressRoutes')); // FIXED: Mounted press routes
 app.use('/api/health', require('./routes/healthRoutes')); // FIXED: Mounted health routes at /api/health
+app.use('/api/stats', require('./routes/statsRoutes'));
 
 // ============================================
 // ERROR HANDLING

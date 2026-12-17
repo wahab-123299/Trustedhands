@@ -221,6 +221,7 @@ const jobSchema = new mongoose.Schema({
   
   startedAt: Date,
   completedAt: Date,
+  releasedAt: Date,
   
   // Legacy dispute fields (keep for backward compatibility)
   disputeReason: {

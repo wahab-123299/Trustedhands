@@ -26,7 +26,7 @@ router.get('/', authenticate, async (req, res) => {
       success: false,
       error: 'Server error while fetching conversations'
     });
-  }
+  });
 });
 
 // GET /api/conversations/:id - Get single conversation
@@ -63,7 +63,7 @@ router.get('/:id', authenticate, async (req, res) => {
   } catch (error) {
     console.error('Error fetching conversation:', error);
     res.status(500).json({ success: false, error: 'Server error' });
-  }
+  });
 });
 
 // POST /api/conversations - Create new conversation
@@ -106,7 +106,7 @@ router.post('/', authenticate, async (req, res) => {
       success: false,
       error: error.message || 'Server error'
     });
-  }
+  });
 });
 
 // POST /api/conversations/:id/messages - Send message
@@ -152,7 +152,7 @@ router.post('/:id/messages', authenticate, async (req, res) => {
   } catch (error) {
     console.error('Error sending message:', error);
     res.status(500).json({ success: false, error: 'Server error' });
-  }
+  });
 });
 
 // PUT /api/conversations/:id/read - Mark as read
@@ -185,7 +185,7 @@ router.put('/:id/read', authenticate, async (req, res) => {
   } catch (error) {
     console.error('Error marking as read:', error);
     res.status(500).json({ success: false, error: 'Server error' });
-  }
+  });
 });
 
 module.exports = router;

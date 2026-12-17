@@ -1,5 +1,9 @@
 const { User, ArtisanProfile } = require('../models');
 const { AppError } = require('../utils/errorHandler');
+const {
+  uploadPrivateDocumentToCloudinary,
+  deleteFromCloudinary
+} = require('../utils/cloudinary');
 
 // ==========================================
 // TIER CONFIGURATION
@@ -501,9 +505,50 @@ exports.verifyCustomerIdentity = async (req, res, next) => {
 // ==========================================
 // ARTISAN IDENTITY VERIFICATION
 // ==========================================
-
 exports.verifyArtisanIdentity = async (req, res, next) => {
+  let uploadedDocument = null;
+
   try {
+    const { idType, idNumber } = req.body;
+
+    const allowedIdTypes = [
+      'nin',
+      'drivers_license',
+      'voters_card',
+      'passport'
+    ];
+
+    if (!allowedIdTypes.includes(idType)) {
+      return next(
+        new AppError(
+          'VALIDATION_ERROR',
+          'Please select a valid identity document type.'
+        )
+      );
+    }
+
+    if (
+      typeof idNumber !== 'string' ||
+      idNumber.trim().length < 4 ||
+      idNumber.trim().length > 50
+    ) {
+      return next(
+        new AppError(
+          'VALIDATION_ERROR',
+          'Please provide a valid identity document number.'
+        )
+      );
+    }
+
+    if (!req.file || !req.file.buffer) {
+      return next(
+        new AppError(
+          'VALIDATION_ERROR',
+          'Please upload your identity document.'
+        )
+      );
+    }
+
     const profile = await ArtisanProfile.findOne({
       userId: req.user._id
     });
@@ -511,28 +556,64 @@ exports.verifyArtisanIdentity = async (req, res, next) => {
     if (!profile) {
       return res.status(404).json({
         success: false,
-        message: 'Artisan profile not found'
+        message: 'Artisan profile not found.'
       });
     }
 
-    profile.verificationStatus = {
-      ...profile.verificationStatus,
-      identity: {
-        verified: true,
-        verifiedAt: new Date()
-      }
+    // Prevent replacing an identity document already awaiting review
+    if (
+      profile.idVerification?.documentImage &&
+      !profile.idVerification?.isVerified &&
+      !profile.idVerification?.rejectedAt
+    ) {
+      return res.status(409).json({
+        success: false,
+        message: 'Your identity document is already awaiting review.'
+      });
+    }
+
+    uploadedDocument = await uploadPrivateDocumentToCloudinary(
+      req.file.buffer,
+      'identity-documents'
+    );
+
+    profile.idVerification = {
+      idType,
+      idNumber: idNumber.trim(),
+      documentImage: uploadedDocument.public_id,
+      isVerified: false,
+      verifiedAt: undefined,
+      verifiedBy: undefined,
+      rejectedAt: undefined,
+      rejectionReason: undefined,
+      submittedAt: new Date()
     };
 
     await profile.save();
 
-    res.json({
+    return res.status(202).json({
       success: true,
-      message: 'Artisan identity verified'
+      status: 'pending',
+      message: 'Your identity document has been submitted and is awaiting admin review.'
     });
+
   } catch (error) {
+    // Remove the uploaded document if saving the profile fails
+    if (uploadedDocument?.public_id) {
+      try {
+        await deleteFromCloudinary(uploadedDocument.public_id, {
+  resource_type: 'image',
+  type: 'authenticated'
+});
+      } catch (cleanupError) {
+        console.error('Identity document cleanup failed:', cleanupError);
+      }
+    }
+
     next(error);
   }
 };
+
 
 
 // ==========================================
