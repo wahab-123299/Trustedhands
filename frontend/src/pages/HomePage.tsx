@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { Search, MapPin, Shield, Star, Users, CheckCircle, ArrowRight, Briefcase } from 'lucide-react';
+import { Search, MapPin, Shield, Star, Users, CheckCircle, ArrowRight, Briefcase, Wrench, Zap, Hammer, Paintbrush, SprayCan, ShieldCheck, Car, Scissors, Settings, Grid3X3, Flame, Layers } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -16,6 +16,25 @@ import { jobApi, artisanApi } from '@/services/api';
 import { Job, ArtisanProfile, NIGERIAN_STATES, SKILL_CATEGORIES } from '@/types';
 import { formatCurrency, formatDate } from '@/lib/utils';
 
+const getServiceIcon = (skill: string) => {
+  const className = "w-8 h-8 mx-auto mb-2 text-emerald-500";
+
+  switch (skill) {
+    case 'Plumbing': return <Wrench className={className} />;
+    case 'Electrical': return <Zap className={className} />;
+    case 'Carpentry': return <Hammer className={className} />;
+    case 'Painting': return <Paintbrush className={className} />;
+    case 'Cleaning': return <SprayCan className={className} />;
+    case 'Security': return <ShieldCheck className={className} />;
+    case 'Driving': return <Car className={className} />;
+    case 'Hairstyling': return <Scissors className={className} />;
+    case 'Mechanics': return <Settings className={className} />;
+    case 'Tiling': return <Grid3X3 className={className} />;
+    case 'Welding': return <Flame className={className} />;
+    case 'POP': return <Layers className={className} />;
+    default: return <Briefcase className={className} />;
+  }
+};
 const HomePage = () => {
   const navigate = useNavigate();
   const [searchQuery, setSearchQuery] = useState('');
@@ -270,7 +289,7 @@ const HomePage = () => {
                 to={`/artisans?skills=${skill}`}
                 className="p-4 bg-white border border-gray-200 rounded-lg text-center hover:border-emerald-500 hover:shadow-md transition-all"
               >
-                <Briefcase className="w-8 h-8 mx-auto mb-2 text-emerald-500" />
+                {getServiceIcon(skill)}
                 <span className="text-sm font-medium text-gray-700">{skill}</span>
               </Link>
             ))}
