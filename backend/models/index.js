@@ -11,6 +11,7 @@ const AvailabilitySlot = require('./AvailabilitySlot');
 const RecurringPattern = require('./RecurringPattern');
 const Favorite = require('./Favorite');
 const Milestone = require('./Milestone');
+const LoginAttempt = require('./LoginAttempt');
 
 module.exports = {
   User,
@@ -24,5 +25,6 @@ module.exports = {
   AvailabilitySlot,
   RecurringPattern,
   Favorite,
-  Milestone
+  Milestone,
+  LoginAttempt
 };
