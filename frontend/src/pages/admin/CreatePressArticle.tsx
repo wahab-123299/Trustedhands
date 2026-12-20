@@ -3,6 +3,7 @@ import { useParams, Link, useNavigate } from 'react-router-dom';
 import { api } from '@/services/api';
 import { ArrowLeft, Calendar, Clock, User, Share2, Twitter, Facebook, Linkedin } from 'lucide-react';
 import { toast } from 'sonner';
+import DOMPurify from 'dompurify';
 
 interface PressArticle {
   _id: string;
@@ -178,7 +179,12 @@ const PressArticlePage: React.FC = () => {
         {/* Article Content */}
         <div 
           className="prose prose-invert prose-lg max-w-none text-gray-300 leading-relaxed"
-          dangerouslySetInnerHTML={{ __html: article.content }}
+          dangerouslySetInnerHTML={{
+          __html: DOMPurify.sanitize(article.content, {
+            ALLOWED_TAGS: ['p', 'h2', 'strong', 'ul', 'ol', 'li', 'blockquote', 'cite'],
+            ALLOWED_ATTR: []
+          })
+        }}
         />
 
         {/* Tags */}

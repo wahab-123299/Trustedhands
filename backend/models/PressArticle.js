@@ -25,7 +25,7 @@ const pressArticleSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 // Index for faster queries
-pressArticleSchema.index({ slug: 1 });
+
 pressArticleSchema.index({ category: 1, publishedAt: -1 });
 pressArticleSchema.index({ featured: 1, publishedAt: -1 });
 

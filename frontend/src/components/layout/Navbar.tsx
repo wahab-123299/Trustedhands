@@ -1,3 +1,4 @@
+
 import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Menu, X, User, MessageSquare, ChevronDown } from 'lucide-react';
@@ -18,7 +19,6 @@ import { getInitials } from '@/lib/utils';
 const Navbar = () => {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const { user, isAuthenticated, logout } = useAuth();
-  // role may include 'admin' at runtime even if the User type doesn't reflect it
   const role = (user as any)?.role;
   const { unreadCount } = useSocket();
   const navigate = useNavigate();
@@ -30,21 +30,18 @@ const Navbar = () => {
     navigate('/');
   };
 
-  // FIXED: Added admin role check
   const getDashboardLink = () => {
     if (role === 'admin') return '/admin/dashboard';
     if (role === 'artisan') return '/artisan/dashboard';
     return '/customer/dashboard';
   };
 
-  // FIXED: Added admin role check for profile
   const getProfileLink = () => {
     if (role === 'admin') return '/admin/profile';
     if (role === 'artisan') return '/artisan/profile';
     return '/customer/profile';
   };
 
-  // FIXED: Added admin role check for messages
   const getMessagesLink = () => {
     if (role === 'admin') return '/admin/messages';
     if (role === 'artisan') return '/artisan/messages';
@@ -62,19 +59,24 @@ const Navbar = () => {
     <nav className="bg-white border-b border-gray-100 sticky top-0 z-50">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex justify-between h-16">
-          {/* Logo */}
+
+          {/* TrustedHand Brand */}
           <div className="flex items-center">
-            <Link to="/" className="flex items-center gap-2">
-              <div className="w-8 h-8 bg-emerald-500 rounded-lg flex items-center justify-center">
-                <span className="text-white font-bold text-lg">T</span>
-              </div>
-              <span className="text-xl font-bold text-gray-900">TrustedHand</span>
+            <Link to="/" className="flex items-center gap-2.5">
+              <img
+                src="/trustedhand-favicon.png"
+                alt="TrustedHand logo"
+                className="w-10 h-10 object-contain"
+              />
+              <span className="text-xl sm:text-2xl font-bold tracking-tight text-gray-900">
+                Trusted<span className="text-emerald-600">Hand</span>
+              </span>
             </Link>
           </div>
 
           {/* Desktop Navigation */}
           <div className="hidden md:flex items-center space-x-8">
-            {navLinks.map((link) => 
+            {navLinks.map((link) =>
               link.hide ? null : (
                 <Link
                   key={link.name}
@@ -87,11 +89,10 @@ const Navbar = () => {
             )}
           </div>
 
-          {/* Right side actions */}
+          {/* Right Side Actions */}
           <div className="hidden md:flex items-center space-x-4">
             {isAuthenticated ? (
               <>
-                {/* Messages */}
                 <Link to={getMessagesLink()} className="relative p-2 text-gray-600 hover:text-emerald-600">
                   <MessageSquare className="w-5 h-5" />
                   {unreadCount > 0 && (
@@ -101,7 +102,6 @@ const Navbar = () => {
                   )}
                 </Link>
 
-                {/* User Dropdown */}
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
                     <Button variant="ghost" className="flex items-center gap-2">
@@ -115,6 +115,7 @@ const Navbar = () => {
                       <ChevronDown className="w-4 h-4 text-gray-500" />
                     </Button>
                   </DropdownMenuTrigger>
+
                   <DropdownMenuContent align="end" className="w-56">
                     <DropdownMenuItem onClick={() => navigate(getDashboardLink())}>
                       <User className="mr-2 h-4 w-4" />
@@ -150,10 +151,12 @@ const Navbar = () => {
             )}
           </div>
 
-          {/* Mobile menu button */}
+          {/* Mobile Menu Button */}
           <div className="md:hidden flex items-center">
             <button
               onClick={toggleMenu}
+              aria-label={isMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
+              aria-expanded={isMenuOpen}
               className="p-2 rounded-md text-gray-600 hover:text-gray-900 hover:bg-gray-100"
             >
               {isMenuOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
@@ -162,7 +165,7 @@ const Navbar = () => {
         </div>
       </div>
 
-      {/* Mobile menu */}
+      {/* Mobile Navigation */}
       {isMenuOpen && (
         <div className="md:hidden bg-white border-t border-gray-100">
           <div className="px-4 pt-2 pb-4 space-y-1">
@@ -178,7 +181,7 @@ const Navbar = () => {
                 </Link>
               )
             )}
-            
+
             {isAuthenticated ? (
               <>
                 <Link
@@ -188,6 +191,7 @@ const Navbar = () => {
                 >
                   Dashboard
                 </Link>
+
                 <Link
                   to={getMessagesLink()}
                   className="block px-3 py-2 rounded-md text-base font-medium text-gray-700 hover:text-emerald-600 hover:bg-gray-50"
@@ -195,6 +199,7 @@ const Navbar = () => {
                 >
                   Messages {unreadCount > 0 && `(${unreadCount})`}
                 </Link>
+
                 <button
                   onClick={() => {
                     handleLogout();
@@ -214,6 +219,7 @@ const Navbar = () => {
                 >
                   Sign In
                 </Link>
+
                 <Link
                   to="/register"
                   className="block px-3 py-2 rounded-md text-base font-medium text-emerald-600 hover:bg-emerald-50"

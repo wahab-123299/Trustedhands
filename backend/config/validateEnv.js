@@ -9,6 +9,7 @@ const requiredEnvVars = [
   'JWT_REFRESH_SECRET',
   'MONGODB_URI',
   'FRONTEND_URL',
+  'LOGIN_ATTEMPT_SECRET',
 ];
 
 const validateEnv = () => {
@@ -55,6 +56,11 @@ const validateEnv = () => {
     warnings.push(`⚠️  JWT_SECRET should be at least 32 characters (current: ${jwtSecret.length})`);
   }
 
+  // Validate LOGIN_ATTEMPT_SECRET format (32 bytes represented as 64 hex characters)
+  const loginAttemptSecret = process.env.LOGIN_ATTEMPT_SECRET;
+  if (loginAttemptSecret && !/^[a-f0-9]{64}$/i.test(loginAttemptSecret)) {
+    warnings.push('LOGIN_ATTEMPT_SECRET must be exactly 64 hexadecimal characters.');
+  }
   // Validate MONGODB_URI has database name
   const mongoUri = process.env.MONGODB_URI;
   if (mongoUri) {

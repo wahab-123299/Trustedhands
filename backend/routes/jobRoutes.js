@@ -108,8 +108,8 @@ router.get('/:id/disputes', authenticate, disputeController.getJobDisputes);
 // Get all disputes (admin)
 router.get('/admin/disputes', authenticate, authorize('admin'), disputeController.getAllDisputes);
 
-// Resolve dispute (admin)
-router.put('/admin/disputes/:disputeId/resolve', authenticate, authorize('admin'), disputeController.resolveDispute);
+
+
 
 
 module.exports = router;

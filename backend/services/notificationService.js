@@ -136,6 +136,14 @@ class NotificationService {
         body: `Your job "${data.jobTitle}" has been completed`,
         data: { screen: 'jobDetails', jobId: data.jobId }
       },
+      milestones_created: {
+        title: 'New Milestones Created',
+        message: `${data.milestoneCount} milestone(s) have been created for "${data.jobTitle}". Total: ₦${data.totalAmount?.toLocaleString()}`
+      },
+      milestone_revision: {
+        title: 'Revision Requested',
+        message: `Customer requested revision for "${data.milestoneTitle}" in "${data.jobTitle}": ${data.reason || 'Please review the requested changes'}`
+      },
       payment_received: {
         title: 'Payment Received',
         body: `You received ₦${data.amount?.toLocaleString()} for "${data.jobTitle}"`,
@@ -329,6 +337,10 @@ class NotificationService {
       job_completed: {
         title: 'Job Completed',
         message: `Your job "${data.jobTitle}" has been completed`
+      },
+      milestone_submitted: {
+        title: 'Milestone Submitted',
+        message: `${data.artisanName || 'The artisan'} submitted "${data.milestoneTitle}" for your review on "${data.jobTitle}"`
       },
       payment_received: {
         title: 'Payment Received',

@@ -67,6 +67,8 @@ const AdminMessages = lazy(() => import('@/pages/admin/AdminMessages' as any));
 const AdminArtisans = lazy(() => import('@/pages/admin/AdminArtisans' as any));
 const AdminUsers = lazy(() => import('@/pages/admin/AdminUsers' as any));
 const AdminVerifications = lazy(() => import('@/pages/admin/AdminVerifications' as any));
+const AdminAuditLogs = lazy(() => import('@/pages/admin/AdminAuditLogs' as any));
+const AdminTransfers = lazy(() => import('@/pages/admin/AdminTransfers' as any));
 
 // Shared Pages
 const ChatPage = lazy(() => import('@/pages/ChatPage'));
@@ -243,6 +245,8 @@ function App() {
                     <Route index element={<Navigate to="dashboard" replace />} />
                     <Route path="dashboard" element={<AdminStats />} />
                     <Route path="users" element={<AdminUsers />} />
+                    <Route path="audit-logs" element={<AdminAuditLogs />} />
+                    <Route path="transfers" element={<AdminTransfers />} />
                     <Route path="verifications" element={<AdminVerifications />} />
                     <Route path="artisans" element={<AdminArtisans />} />
                     <Route path="stats" element={<AdminStats />} />

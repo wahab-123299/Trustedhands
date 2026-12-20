@@ -1,8 +1,7 @@
-const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
 const { body, validationResult } = require('express-validator');
-const { User, ArtisanProfile, Wallet } = require('../models');
+const { User, ArtisanProfile, Wallet, LoginAttempt } = require('../models');
 const { sendEmail, sendWelcomeEmail } = require('../utils/emailService');
 const NotificationService = require('../services/notificationService');
 const { AppError } = require('../utils/errorHandler');
@@ -13,12 +12,177 @@ const log = (...args) => {
   if (isDev) console.log(...args);
 };
 
+const hashLoginIdentifier = (value) => {
+  const secret = process.env.LOGIN_ATTEMPT_SECRET;
+
+  if (!secret || !/^[a-f0-9]{64}$/i.test(secret)) {
+    throw new Error('LOGIN_ATTEMPT_SECRET is missing or invalid.');
+  }
+
+  return crypto
+    .createHmac('sha256', Buffer.from(secret, 'hex'))
+    .update(value)
+    .digest('hex');
+};
+const LOGIN_MAX_ATTEMPTS = 5;
+const LOGIN_LOCKOUT_MS = 15 * 60 * 1000;
+const LOGIN_ATTEMPT_TTL_MS = 30 * 60 * 1000;
+
+const createLoginRateLimitError = (lockedUntil) => {
+  const retryMinutes = lockedUntil
+    ? Math.max(1, Math.ceil((new Date(lockedUntil).getTime() - Date.now()) / 60000))
+    : 15;
+
+  const error = new AppError(
+    'AUTH_INVALID_CREDENTIALS',
+    `Too many failed login attempts. Please try again in ${retryMinutes} minute${retryMinutes === 1 ? '' : 's'}.`
+  );
+
+  error.code = 'AUTH_RATE_LIMIT';
+  error.statusCode = 429;
+  return error;
+};
+
+const assertLoginNotLocked = async ({ emailHash, ipHash }) => {
+  await LoginAttempt.init();
+
+  const attempt = await LoginAttempt.findOne({ emailHash, ipHash })
+    .select('lockedUntil')
+    .lean();
+
+  if (attempt?.lockedUntil && new Date(attempt.lockedUntil).getTime() > Date.now()) {
+    throw createLoginRateLimitError(attempt.lockedUntil);
+  }
+};
+
+const recordFailedLoginAttempt = async ({ emailHash, ipHash }) => {
+  await LoginAttempt.init();
+
+  const now = new Date();
+  const epoch = new Date(0);
+  const lockedUntil = new Date(now.getTime() + LOGIN_LOCKOUT_MS);
+  const expiresAt = new Date(now.getTime() + LOGIN_ATTEMPT_TTL_MS);
+
+  const pipeline = [
+    {
+      $set: {
+        emailHash: { $literal: emailHash },
+        ipHash: { $literal: ipHash },
+        __loginWasLocked: {
+          $gt: [{ $ifNull: ['$lockedUntil', epoch] }, now]
+        },
+        __loginExpired: {
+          $or: [
+            { $lte: [{ $ifNull: ['$expiresAt', epoch] }, now] },
+            {
+              $and: [
+                { $ne: [{ $ifNull: ['$lockedUntil', null] }, null] },
+                { $lte: ['$lockedUntil', now] }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      $set: {
+        __loginNextAttempts: {
+          $cond: [
+            '$__loginWasLocked',
+            { $ifNull: ['$attempts', 0] },
+            {
+              $cond: [
+                '$__loginExpired',
+                1,
+                { $add: [{ $ifNull: ['$attempts', 0] }, 1] }
+              ]
+            }
+          ]
+        },
+        createdAt: { $ifNull: ['$createdAt', now] },
+        updatedAt: now
+      }
+    },
+    {
+      $set: {
+        attempts: '$__loginNextAttempts',
+        lockedUntil: {
+          $cond: [
+            '$__loginWasLocked',
+            '$lockedUntil',
+            {
+              $cond: [
+                { $gte: ['$__loginNextAttempts', LOGIN_MAX_ATTEMPTS] },
+                lockedUntil,
+                null
+              ]
+            }
+          ]
+        },
+        expiresAt: {
+          $cond: [
+            '$__loginWasLocked',
+            { $max: [{ $ifNull: ['$expiresAt', expiresAt] }, expiresAt] },
+            expiresAt
+          ]
+        }
+      }
+    },
+    {
+      $unset: ['__loginWasLocked', '__loginExpired', '__loginNextAttempts']
+    }
+  ];
+
+  const filter = { emailHash, ipHash };
+  const options = {
+    upsert: true,
+    new: true,
+    setDefaultsOnInsert: false,
+    timestamps: false
+  };
+
+  try {
+    const updated = await LoginAttempt.findOneAndUpdate(filter, pipeline, options).lean();
+
+    if (!updated) {
+      throw new Error('Failed to record the login attempt.');
+    }
+
+    return updated;
+  } catch (error) {
+    if (error?.code !== 11000) {
+      throw error;
+    }
+
+    // Another simultaneous request created this pair first.
+    const updated = await LoginAttempt.findOneAndUpdate(
+      filter,
+      pipeline,
+      { ...options, upsert: false }
+    ).lean();
+
+    if (!updated) {
+      throw new Error('Failed to record the concurrent login attempt.');
+    }
+
+    return updated;
+  }
+};
+
+const rejectFailedLogin = async ({ emailHash, ipHash }) => {
+  const attempt = await recordFailedLoginAttempt({ emailHash, ipHash });
+
+  if (attempt.lockedUntil && new Date(attempt.lockedUntil).getTime() > Date.now()) {
+    throw createLoginRateLimitError(attempt.lockedUntil);
+  }
+
+  throw new AppError('AUTH_INVALID_CREDENTIALS', 'Email or password is incorrect.');
+};
+
 // ==========================================
 // FIXED: Unified JWT env var names
 // ==========================================
 const generateTokens = (userId) => {
-  log('[JWT] Using secret:', process.env.JWT_SECRET?.substring(0, 10) + '...');
-  log('[JWT] Refresh secret:', process.env.JWT_REFRESH_SECRET?.substring(0, 10) + '...');
 
   const accessToken = jwt.sign(
     { userId: userId.toString() },
@@ -307,7 +471,7 @@ exports.register = [
           refreshToken,
           unreadMessageCount: 0,
           unreadNotifications: unreadNotifications,
-          dashboardRoute: role === 'artisan' ? '/artisan/dashboard' : '/customer/dashboard'
+          dashboardRoute: user.role === 'admin' ? '/admin/dashboard' : user.role === 'artisan' ? '/artisan/dashboard' : '/customer/dashboard'
         }
       });
     } catch (error) {
@@ -322,72 +486,49 @@ exports.register = [
 
 exports.login = async (req, res, next) => {
   try {
-    const { email, password } = req.body;
+    const { email, password } = req.body || {};
 
-    // FORCE production logging for login diagnostics
-    console.log('=== LOGIN DEBUG ===');
-    console.log('Email received:', email);
-    console.log('Password length:', password?.length);
-    console.log('Database connected:', mongoose.connection.readyState === 1);
-    console.log('Database name:', mongoose.connection.name);
-
-    if (!email || !password) {
-      console.log('LOGIN REJECTED: Missing email or password');
+    if (typeof email !== 'string' || !email.trim() ||
+        typeof password !== 'string' || !password) {
       throw new AppError('VALIDATION_ERROR', 'Please provide email and password.');
     }
 
-    // FIXED: Also check if user exists WITHOUT password to detect OAuth users
-    const userWithPassword = await User.findByEmailWithPassword(email.toLowerCase());
-    const userNoPassword = await User.findOne({ email: email.toLowerCase() });
+    const normalizedEmail = email.trim().toLowerCase();
+    const ipAddress = req.ip || req.socket?.remoteAddress;
 
-    console.log('User found (with password query):', !!userWithPassword);
-    console.log('User found (any):', !!userNoPassword);
-
-    if (!userWithPassword && !userNoPassword) {
-      console.log('LOGIN REJECTED: User not found for email:', email.toLowerCase());
-      console.log('Total users in DB:', await User.countDocuments());
-      
-      // DEBUG: List first 10 emails in DB to verify DB connection
-      const allUsers = await User.find({}, 'email authProvider').limit(10).lean();
-      console.log('All emails in current DB:', allUsers.map(u => `${u.email} (${u.authProvider})`));
-      
-      throw new AppError('AUTH_INVALID_CREDENTIALS', 'Email or password is incorrect.');
+    if (typeof ipAddress !== 'string' || !ipAddress.trim()) {
+      throw new Error('Unable to determine client IP for login protection.');
     }
 
-    // FIXED: If user exists but has no password, they signed up via OAuth
+    const emailHash = hashLoginIdentifier(normalizedEmail);
+    const ipHash = hashLoginIdentifier(ipAddress.trim());
+
+    await assertLoginNotLocked({ emailHash, ipHash });
+
+    const userWithPassword = await User.findByEmailWithPassword(normalizedEmail);
+    const userNoPassword = await User.findOne({ email: normalizedEmail });
+
+    if (!userWithPassword && !userNoPassword) {
+      await rejectFailedLogin({ emailHash, ipHash });
+    }
+
     if (!userWithPassword && userNoPassword) {
-      console.log('LOGIN REJECTED: OAuth user trying password login. Provider:', userNoPassword.authProvider);
-      throw new AppError(
-        'AUTH_OAUTH_USER', 
-        `This account was created with ${userNoPassword.authProvider}. Please use ${userNoPassword.authProvider} to log in, or use "Forgot Password" to set a password.`
-      );
+      await rejectFailedLogin({ emailHash, ipHash });
     }
 
     const user = userWithPassword;
 
-    console.log('User ID:', user._id.toString());
-    console.log('User email:', user.email);
-    console.log('User role:', user.role);
-    console.log('User authProvider:', user.authProvider);
-    console.log('Has googleId:', !!user.googleId);
-    console.log('Has facebookId:', !!user.facebookId);
-    console.log('Stored password exists:', !!user.password);
-    console.log('Stored password type:', typeof user.password);
-    console.log('Stored password length:', user.password?.length);
-    console.log('Password is bcrypt hash:', user.password?.startsWith('$2'));
-
     if (!user.isActive) {
-      console.log('LOGIN REJECTED: Account deactivated');
       throw new AppError('AUTH_UNAUTHORIZED', 'Your account has been deactivated.');
     }
 
     const isPasswordValid = await user.comparePassword(password);
-    console.log('Password validation result:', isPasswordValid);
 
     if (!isPasswordValid) {
-      console.log('LOGIN REJECTED: Password mismatch');
-      throw new AppError('AUTH_INVALID_CREDENTIALS', 'Email or password is incorrect.');
+      await rejectFailedLogin({ emailHash, ipHash });
     }
+
+    await LoginAttempt.deleteOne({ emailHash, ipHash });
 
     await user.updateLastLogin();
 
@@ -407,8 +548,6 @@ exports.login = async (req, res, next) => {
     res.cookie('accessToken', accessToken, getCookieOptions(15 * 60 * 1000));
     res.cookie('refreshToken', refreshToken, getCookieOptions(7 * 24 * 60 * 60 * 1000));
 
-    console.log('LOGIN SUCCESS for user:', user.email);
-
     res.json({
       success: true,
       message: 'Login successful',
@@ -417,11 +556,10 @@ exports.login = async (req, res, next) => {
         accessToken,
         refreshToken,
         unreadMessageCount: unreadCount,
-        dashboardRoute: user.role === 'artisan' ? '/artisan/dashboard' : '/customer/dashboard'
+        dashboardRoute: user.role === 'admin' ? '/admin/dashboard' : user.role === 'artisan' ? '/artisan/dashboard' : '/customer/dashboard'
       }
     });
   } catch (error) {
-    console.log('LOGIN ERROR:', error.message);
     next(error);
   }
 };
@@ -609,7 +747,6 @@ exports.verifyEmail = async (req, res, next) => {
     }
 
     user.isEmailVerified = true;
-    user.isVerified = true;
     user.emailVerificationToken = undefined;
     user.emailVerificationExpires = undefined;
     await user.save();
@@ -792,6 +929,9 @@ exports.resetPassword = async (req, res, next) => {
     user.passwordResetExpires = undefined;
     user.refreshTokens = [];
     await user.save();
+
+    const emailHash = hashLoginIdentifier(user.email.trim().toLowerCase());
+    await LoginAttempt.deleteMany({ emailHash });
 
     try {
       await NotificationService.send({

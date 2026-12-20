@@ -32,10 +32,37 @@ exports.uploadToCloudinary = (buffer, folder = 'uploads') => {
   });
 };
 
-// Delete image from Cloudinary
-exports.deleteFromCloudinary = async (publicId) => {
+// Upload sensitive documents using authenticated delivery
+exports.uploadPrivateDocumentToCloudinary = (buffer, folder = 'identity-documents') => {
+  return new Promise((resolve, reject) => {
+    const uploadStream = cloudinary.uploader.upload_stream(
+      {
+        folder: `trustedhand/${folder}`,
+        resource_type: 'image',
+        type: 'authenticated',
+        unique_filename: true,
+        overwrite: false
+      },
+      (error, result) => {
+        if (error) {
+          reject(error);
+        } else {
+          resolve(result);
+        }
+      }
+    );
+
+    uploadStream.end(buffer);
+  });
+};
+
+// Delete image or other asset from Cloudinary
+exports.deleteFromCloudinary = async (publicId, options = null) => {
   try {
-    const result = await cloudinary.uploader.destroy(publicId);
+    const result = options
+      ? await cloudinary.uploader.destroy(publicId, options)
+      : await cloudinary.uploader.destroy(publicId);
+
     return result;
   } catch (error) {
     console.error('Cloudinary delete error:', error);

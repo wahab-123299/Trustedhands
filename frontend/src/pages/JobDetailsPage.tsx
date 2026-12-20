@@ -89,21 +89,39 @@ const JobDetails: React.FC = () => {
   };
 
   // ==============================
-  // CUSTOMER: Release payment (confirm completion)
+  // CUSTOMER: Confirm job completion
   // ==============================
   const handleConfirmCompletion = async () => {
     if (!job) return;
-    
+
     try {
       setIsProcessing(true);
-      
-      // FIXED: Calls POST /payments/release/:jobId to release escrow to artisan
+      await jobApi.confirmCompletion(job._id);
+      toast.success('Job completion confirmed!');
+      fetchJobDetails();
+    } catch (error: any) {
+      toast.error(
+        error.response?.data?.error?.message ||
+        'Failed to confirm job completion'
+      );
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleReleasePayment = async () => {
+    if (!job) return;
+
+    try {
+      setIsProcessing(true);
       await paymentApi.releasePayment(job._id);
-      
       toast.success('Payment released to artisan!');
       fetchJobDetails();
     } catch (error: any) {
-      toast.error(error.response?.data?.error?.message || 'Failed to release payment');
+      toast.error(
+        error.response?.data?.error?.message ||
+        'Failed to release payment'
+      );
     } finally {
       setIsProcessing(false);
     }
@@ -314,14 +332,17 @@ const JobDetails: React.FC = () => {
               )}
 
               {/* Customer: Release Payment (after job completed) */}
-              {isCustomer && job.status === 'completed' && job.paymentStatus === 'paid' && (
+              {isCustomer &&
+                job.status === 'in_progress' &&
+                job.paymentStatus === 'paid' &&
+                !job.customerConfirmed && (
                 <Button 
                   className="w-full bg-green-600 hover:bg-green-700"
                   onClick={handleConfirmCompletion}
                   disabled={isProcessing}
                 >
                   <CheckCircle className="w-4 h-4 mr-2" />
-                  Release Payment
+                  Confirm Completion
                 </Button>
               )}
 

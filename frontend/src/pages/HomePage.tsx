@@ -85,14 +85,17 @@ const HomePage = () => {
           <div className="grid lg:grid-cols-2 gap-12 items-center">
             <div>
               <Badge className="mb-4 bg-emerald-100 text-emerald-700 hover:bg-emerald-100">
-                #1 Artisan Marketplace in Nigeria
+                A marketplace for skills, services and opportunities
               </Badge>
               <h1 className="text-4xl lg:text-5xl font-bold text-gray-900 mb-6 leading-tight">
-                Find Skilled <span className="text-emerald-600">Artisans</span> for Your Home, Organisation or Business Needs
+                Find Skilled <span className="text-emerald-600">People.</span>
+                <br />
+                Earn Through Your Skills.
               </h1>
               <p className="text-lg text-gray-600 mb-8">
-                Connect with trusted skilled workers for your home repairs, renovations, 
-                and maintenance needs. Verified professionals, secure payments, guaranteed satisfaction.
+                Connect with skilled professionals for your home, organisation or business.
+                Or put your skills to work, find opportunities and earn through TrustedHand.
+                Whether you have formal qualifications or practical experience, there is room to grow.
               </p>
 
               {/* Search Box */}
@@ -130,6 +133,21 @@ const HomePage = () => {
                     Search
                   </Button>
                 </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-3 mt-5">
+                <Link to="/artisans">
+                  <Button className="w-full bg-emerald-600 hover:bg-emerald-700">
+                    Find a Professional
+                    <ArrowRight className="w-4 h-4 ml-2" />
+                  </Button>
+                </Link>
+
+                <Link to="/register">
+                  <Button variant="outline" className="w-full">
+                    Earn with TrustedHand
+                  </Button>
+                </Link>
               </div>
 
               {/* Trust Badges */}

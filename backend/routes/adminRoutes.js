@@ -16,6 +16,8 @@ router.patch('/users/:userId/status', adminController.toggleUserStatus);
 
 // Transactions
 router.get('/transactions', adminController.getAllTransactions);
+router.get('/transfers', adminController.getAllTransfers);
+router.get('/audit-logs', adminController.getAuditLogs);
 
 // Disputes
 router.get('/disputes', adminController.getAllDisputes);

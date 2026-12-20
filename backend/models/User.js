@@ -93,10 +93,20 @@ const userSchema = new mongoose.Schema({
       message: 'Invalid image URL format'
     }
   },
+  // Dedicated identity verification flag.
+  // This must never be set by email verification.
+  isIdentityVerified: {
+    type: Boolean,
+    default: false
+  },
+
+  // Legacy field. Retained temporarily for backward compatibility.
+  // New code must use isIdentityVerified instead.
   isVerified: {
     type: Boolean,
     default: false
   },
+
   isEmailVerified: {
     type: Boolean,
     default: false
@@ -135,7 +145,6 @@ const userSchema = new mongoose.Schema({
     createdAt: { 
       type: Date, 
       default: Date.now,
-      expires: '7d'
     },
     deviceInfo: String
   }],
@@ -147,7 +156,6 @@ const userSchema = new mongoose.Schema({
     blacklistedAt: { 
       type: Date, 
       default: Date.now,
-      expires: '30d'
     }
   }],
   googleId: {
@@ -204,37 +212,26 @@ userSchema.pre('save', async function(next) {
 // ==========================================
 userSchema.methods.comparePassword = async function(candidatePassword) {
   if (!this.password) {
-    console.log('[comparePassword] No password stored (OAuth user?)');
     return false;
   }
 
-  const isBcryptHash = typeof this.password === 'string' && 
-                       (this.password.startsWith('$2a$') || 
-                        this.password.startsWith('$2b$') || 
+  const isBcryptHash = typeof this.password === 'string' &&
+                       (this.password.startsWith('$2a$') ||
+                        this.password.startsWith('$2b$') ||
                         this.password.startsWith('$2y$'));
 
   if (!isBcryptHash) {
-    console.log('[comparePassword] WARNING: Password is NOT a bcrypt hash!');
-    console.log('[comparePassword] Password type:', typeof this.password);
-    console.log('[comparePassword] Password prefix:', this.password.substring(0, 20));
-
-    // Fallback for plaintext passwords
     const isMatch = this.password === candidatePassword;
     if (isMatch) {
-      console.log('[comparePassword] Plaintext match! Re-hashing...');
       this.password = await bcrypt.hash(candidatePassword, 12);
       await this.save();
-      console.log('[comparePassword] Re-hashed successfully.');
     }
     return isMatch;
   }
 
   try {
-    const result = await bcrypt.compare(candidatePassword, this.password);
-    console.log('[comparePassword] Bcrypt compare result:', result);
-    return result;
-  } catch (err) {
-    console.error('[comparePassword] Bcrypt error:', err.message);
+    return await bcrypt.compare(candidatePassword, this.password);
+  } catch {
     return false;
   }
 };
@@ -307,7 +304,7 @@ userSchema.statics.findOrCreateOAuthUser = async function(profile, provider) {
     return user;
   }
 
-  // FIXED #37: New OAuth user — default to customer but flag for role selection
+  // FIXED #37: New OAuth user - default to customer but flag for role selection
   const userData = {
     email: email.toLowerCase(),
     fullName: profile.displayName || `${profile.name?.givenName || ''} ${profile.name?.familyName || ''}`.trim(),

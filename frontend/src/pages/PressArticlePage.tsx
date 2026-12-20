@@ -3,6 +3,7 @@ import React, { useEffect, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import axios from 'axios';
 import { ArrowLeft, Calendar, Clock, User } from 'lucide-react';
+import DOMPurify from 'dompurify';
 
 interface PressArticle {
   _id: string;
@@ -115,7 +116,12 @@ const PressArticlePage: React.FC = () => {
         {/* Content */}
         <div 
           className="prose prose-invert prose-lg max-w-none"
-          dangerouslySetInnerHTML={{ __html: article.content }}
+          dangerouslySetInnerHTML={{
+          __html: DOMPurify.sanitize(article.content, {
+          ALLOWED_TAGS: ['p', 'h2', 'strong', 'ul', 'ol', 'li', 'blockquote', 'cite'],
+          ALLOWED_ATTR: []
+        })
+      }}
         />
 
         {/* Tags */}
