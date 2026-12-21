@@ -24,7 +24,7 @@ const isPopulatedUser = (
 };
 
 const ArtisanProfilePage = () => {
-  const { id } = useParams<{ id: string }>();
+  const { artisanId: id } = useParams<{ artisanId: string }>();
   const { user, artisanProfile, updateArtisanProfile } = useAuth();
 
   const [profile, setProfile] = useState<ArtisanProfile | null>(null);
