@@ -547,7 +547,7 @@ export const authApi = {
   // FIXED: Reset password — changed from POST to PUT to match backend
   // Actually backend uses POST, so this stays POST
   // ==========================================
-  resetPassword: (token: string, password: string) => api.post<ApiResponse<void>>(`/auth/reset-password/${token}`, { password }),
+  resetPassword: (token: string, password: string) => api.post<ApiResponse<void>>(`/auth/reset-password/${token}`, { password, confirmPassword: password }),
 };
 
 export const userApi = {
